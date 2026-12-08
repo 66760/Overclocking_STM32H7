@@ -182,6 +182,7 @@ static OC_NOINLINE uint32_t OC_LcgBlock(uint32_t iters, uint32_t seed);
 static void OC_StressTest(void);
 static void OC_MemTest(void);
 static void OC_ClockApply(void);
+static void OC_DacAdcLoopback(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -522,6 +523,101 @@ static void OC_ClockApply(void)
   }
 }
 
+/* ===========================================================================
+ *  DAC1 -> ADC1 loopback bring-up      PA4 ---- jumper ---- PA5
+ *
+ *  CubeMX configured both converters on TIM15 TRGO, so nothing is
+ *  reconfigured here: start TIM15 (PSC = 0, ARR = 349 -> ~1 MHz update rate),
+ *  write a DAC code, wait for the next update event to latch DHR into DOR,
+ *  then arm the ADC so that the following trigger converts exactly once.
+ *
+ *  Scaling check: a 12-bit DAC code C must come back as a 16-bit ADC code
+ *  C * 16, so 'diff' below has to stay near zero if the wiring, the DAC and
+ *  the ADC all work. A constant offset is the calibration / VREF error, a
+ *  growing or random error is noise or a bad sampling time.
+ *
+ *  Note the ADC clock: ADC_CLOCK_SYNC_PCLK_DIV4 selects HCLK/4 (CKMODE = 3).
+ *  With HCLK = 355 MHz that is 88.7 MHz, above the 50 MHz the H743 ADC is
+ *  specified for, so treat the absolute accuracy with suspicion and the
+ *  linearity as the real pass/fail criterion. Move the ADC to an async
+ *  kernel clock (PLL2P / PLL3R) if accurate readings are required.
+ * ========================================================================= */
+static void OC_DacAdcLoopback(void)
+{
+  static const uint16_t codes[] =
+  {
+    0U, 256U, 512U, 1024U, 2048U, 3072U, 3840U, 4095U
+  };
+  uint32_t i;
+  uint32_t raw;
+  uint32_t expect;
+  uint32_t vdac_mv;
+  uint32_t vadc_mv;
+  uint32_t adc_hz;
+  int32_t  diff;
+
+  adc_hz = HAL_RCC_GetHCLKFreq() / 4U;      /* ADC_CLOCK_SYNC_PCLK_DIV4 */
+
+  OC_UartPrintf("\r\n=== DAC1(PA4) -> ADC1(PA5) loopback ===\r\n");
+  OC_UartPrintf(" VDDA assumed 3300 mV | DAC 12 bit | ADC 16 bit\r\n");
+  OC_UartPrintf(" ADC clock    : %u.%u MHz (HCLK/4)%s\r\n",
+                (unsigned)(adc_hz / 1000000U),
+                (unsigned)((adc_hz / 100000U) % 10U),
+                (adc_hz > 50000000U) ? "   <-- above the 50 MHz ADC limit" : "");
+
+  if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+    OC_UartPrintf(" ADC calibration FAILED\r\n");
+  }
+
+  if (HAL_TIM_Base_Start(&htim15) != HAL_OK)
+  {
+    OC_UartPrintf(" TIM15 start FAILED\r\n");
+    return;
+  }
+
+  OC_UartPrintf(" code    raw  expect  diff  Vdac(mV) Vadc(mV)\r\n");
+
+  for (i = 0U; i < (sizeof(codes) / sizeof(codes[0])); i++)
+  {
+    uint16_t code = codes[i];
+
+    (void)HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, code);
+    HAL_Delay(3U);                     /* TIM15 trigger latches DHR -> DOR */
+
+    if (HAL_ADC_Start(&hadc1) != HAL_OK)
+    {
+      OC_UartPrintf(" ADC start error 0x%08X at code %u\r\n",
+                    (unsigned)HAL_ADC_GetError(&hadc1), (unsigned)code);
+      continue;
+    }
+
+    if (HAL_ADC_PollForConversion(&hadc1, 20U) != HAL_OK)
+    {
+      OC_UartPrintf(" ADC timeout at code %u (state 0x%08X err 0x%08X)\r\n",
+                    (unsigned)code, (unsigned)HAL_ADC_GetState(&hadc1),
+                    (unsigned)HAL_ADC_GetError(&hadc1));
+      (void)HAL_ADC_Stop(&hadc1);
+      continue;
+    }
+
+    raw = HAL_ADC_GetValue(&hadc1);
+    (void)HAL_ADC_Stop(&hadc1);
+
+    expect  = (uint32_t)code * 16U;
+    diff    = (int32_t)raw - (int32_t)expect;
+    vdac_mv = ((uint32_t)code * 3300U) / 4095U;
+    vadc_mv = (raw * 3300U) / 65535U;
+
+    OC_UartPrintf(" %4u  %5u  %6u  %4d  %7u  %7u\r\n",
+                  (unsigned)code, (unsigned)raw, (unsigned)expect,
+                  (int)diff, (unsigned)vdac_mv, (unsigned)vadc_mv);
+  }
+
+  (void)HAL_TIM_Base_Stop(&htim15);
+  OC_UartPrintf("======================================\r\n");
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -592,6 +688,9 @@ int main(void)
                     (unsigned int)st);
     }
   }
+  /* --- DAC / ADC bring-up: one conversion per code, no DMA -------------- */
+  OC_DacAdcLoopback();
+
   OC_UartPrintf("\r\n[run] blocks |    cycles |   cyc/it | throughput | checksum\r\n");
 
   /* USER CODE END 2 */
