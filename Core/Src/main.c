@@ -119,6 +119,7 @@
 #define OC_BLOCK_ITER     1000000UL   /* deterministic work block (checksum) */
 #define OC_STRESS_MS      800UL       /* ~80 % CPU load -> thermal stress    */
 #define OC_LOOP_DELAY_MS  200UL       /* idle part of one report period      */
+#define OC_DAC_SETTLE_MS  20UL        /* DAC/ADC settling between points     */
 
 /* ---- memory path test ----------------------------------------------------
  * Everything else in this harness runs out of registers and the stack, and the
@@ -182,6 +183,7 @@ static OC_NOINLINE uint32_t OC_LcgBlock(uint32_t iters, uint32_t seed);
 static void OC_StressTest(void);
 static void OC_MemTest(void);
 static void OC_ClockApply(void);
+static uint32_t OC_AdcOnce(void);
 static void OC_DacAdcLoopback(void);
 /* USER CODE END PFP */
 
@@ -542,6 +544,24 @@ static void OC_ClockApply(void)
  *  linearity as the real pass/fail criterion. Move the ADC to an async
  *  kernel clock (PLL2P / PLL3R) if accurate readings are required.
  * ========================================================================= */
+/* One polling conversion, started on the next TIM15 trigger. Returns
+ * 0xFFFFFFFF on any HAL error so the caller prints an obvious out-of-range
+ * value instead of a plausible looking number. */
+static uint32_t OC_AdcOnce(void)
+{
+  uint32_t v = 0xFFFFFFFFUL;
+
+  if (HAL_ADC_Start(&hadc1) == HAL_OK)
+  {
+    if (HAL_ADC_PollForConversion(&hadc1, 20U) == HAL_OK)
+    {
+      v = HAL_ADC_GetValue(&hadc1);
+    }
+    (void)HAL_ADC_Stop(&hadc1);
+  }
+  return v;
+}
+
 static void OC_DacAdcLoopback(void)
 {
   static const uint16_t codes[] =
@@ -549,9 +569,9 @@ static void OC_DacAdcLoopback(void)
     0U, 256U, 512U, 1024U, 2048U, 3072U, 3840U, 4095U
   };
   uint32_t i;
-  uint32_t raw;
+  uint32_t raw_now;
+  uint32_t raw_set;
   uint32_t expect;
-  uint32_t vdac_mv;
   uint32_t vadc_mv;
   uint32_t adc_hz;
   int32_t  diff;
@@ -559,7 +579,9 @@ static void OC_DacAdcLoopback(void)
   adc_hz = HAL_RCC_GetHCLKFreq() / 4U;      /* ADC_CLOCK_SYNC_PCLK_DIV4 */
 
   OC_UartPrintf("\r\n=== DAC1(PA4) -> ADC1(PA5) loopback ===\r\n");
-  OC_UartPrintf(" VDDA assumed 3300 mV | DAC 12 bit | ADC 16 bit\r\n");
+  OC_UartPrintf(" VDDA 3300 mV | DAC 12 bit, output buffer ON | ADC 16 bit\r\n");
+  OC_UartPrintf(" Buffer ON limits the swing: code 0 -> ~0.2 V, 4095 -> ~3.1 V,\r\n");
+  OC_UartPrintf(" so the two end points are expected to be off, that is normal.\r\n");
   OC_UartPrintf(" ADC clock    : %u.%u MHz (HCLK/4)%s\r\n",
                 (unsigned)(adc_hz / 1000000U),
                 (unsigned)((adc_hz / 100000U) % 10U),
@@ -576,46 +598,47 @@ static void OC_DacAdcLoopback(void)
     return;
   }
 
-  OC_UartPrintf(" code    raw  expect  diff  Vdac(mV) Vadc(mV)\r\n");
+  /* The channel output stays disabled - pin high-Z - until the channel is
+   * started; HAL_DAC_SetValue only writes the holding register. This is what
+   * made the first run read floating noise on PA4. */
+  if (HAL_DAC_Start(&hdac1, DAC_CHANNEL_1) != HAL_OK)
+  {
+    OC_UartPrintf(" DAC start FAILED\r\n");
+    (void)HAL_TIM_Base_Stop(&htim15);
+    return;
+  }
+
+  OC_UartPrintf(" code   raw(t0)  raw(%u ms)  expect  diff  Vadc(mV)\r\n",
+                (unsigned)OC_DAC_SETTLE_MS);
 
   for (i = 0U; i < (sizeof(codes) / sizeof(codes[0])); i++)
   {
     uint16_t code = codes[i];
 
     (void)HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, code);
-    HAL_Delay(3U);                     /* TIM15 trigger latches DHR -> DOR */
+    raw_now = OC_AdcOnce();          /* the moment the code is written   */
+    HAL_Delay(OC_DAC_SETTLE_MS);
+    raw_set = OC_AdcOnce();          /* everything settled               */
 
-    if (HAL_ADC_Start(&hadc1) != HAL_OK)
+    if ((raw_now > 65535U) || (raw_set > 65535U))
     {
-      OC_UartPrintf(" ADC start error 0x%08X at code %u\r\n",
-                    (unsigned)HAL_ADC_GetError(&hadc1), (unsigned)code);
+      OC_UartPrintf(" %4u  ADC read error (t0 0x%08X, settled 0x%08X)\r\n",
+                    (unsigned)code, (unsigned)raw_now, (unsigned)raw_set);
       continue;
     }
-
-    if (HAL_ADC_PollForConversion(&hadc1, 20U) != HAL_OK)
-    {
-      OC_UartPrintf(" ADC timeout at code %u (state 0x%08X err 0x%08X)\r\n",
-                    (unsigned)code, (unsigned)HAL_ADC_GetState(&hadc1),
-                    (unsigned)HAL_ADC_GetError(&hadc1));
-      (void)HAL_ADC_Stop(&hadc1);
-      continue;
-    }
-
-    raw = HAL_ADC_GetValue(&hadc1);
-    (void)HAL_ADC_Stop(&hadc1);
 
     expect  = (uint32_t)code * 16U;
-    diff    = (int32_t)raw - (int32_t)expect;
-    vdac_mv = ((uint32_t)code * 3300U) / 4095U;
-    vadc_mv = (raw * 3300U) / 65535U;
+    diff    = (int32_t)raw_set - (int32_t)expect;
+    vadc_mv = (raw_set * 3300U) / 65535U;
 
-    OC_UartPrintf(" %4u  %5u  %6u  %4d  %7u  %7u\r\n",
-                  (unsigned)code, (unsigned)raw, (unsigned)expect,
-                  (int)diff, (unsigned)vdac_mv, (unsigned)vadc_mv);
+    OC_UartPrintf(" %4u  %8u  %9u  %6u  %5d  %6u\r\n",
+                  (unsigned)code, (unsigned)raw_now, (unsigned)raw_set,
+                  (unsigned)expect, (int)diff, (unsigned)vadc_mv);
   }
 
+  (void)HAL_DAC_Stop(&hdac1, DAC_CHANNEL_1);
   (void)HAL_TIM_Base_Stop(&htim15);
-  OC_UartPrintf("======================================\r\n");
+  OC_UartPrintf("===========================\r\n");
 }
 
 /* USER CODE END 0 */
