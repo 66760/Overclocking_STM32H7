@@ -198,7 +198,8 @@ static void OC_MemTest(void);
 static void OC_ClockApply(void);
 static uint32_t OC_AdcOnce(void);
 static void OC_DacAdcLoopback(void);
-static void OC_TriangleDacAdcDump(void);
+static void OC_TriangleStart(void);
+static void OC_AdcCapturePrint(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -657,36 +658,36 @@ static void OC_DacAdcLoopback(void)
 
 /* ===========================================================================
  *  10 kHz triangle on PA4 (DAC + circular DMA), sampled by ADC1 into 2048
- *  points (DMA one shot), then dumped as "index,value".
+ *  points (DMA one shot) once per loop iteration.
  *
- *  TIM15 TRGO drives both converters. The reload is recomputed at run time so
- *  the trigger is exactly OC_TRIG_HZ whatever the PLL is set to; 100 triangle
+ *  TIM15 TRGO drives the DAC. The reload is recomputed at run time so the
+ *  trigger is exactly OC_TRIG_HZ whatever the PLL is set to; 100 triangle
  *  points per period therefore give exactly 10 kHz.
+ *
+ *  OC_TriangleStart()      runs once: builds the pattern, sets the reload,
+ *                          starts TIM15 and the DAC DMA. It keeps running.
+ *  OC_AdcCapturePrint()    runs every loop: one capture, then exactly 2048
+ *                          "index,value" lines and nothing else, so the host
+ *                          tool sees back-to-back blocks.
  *
  *  Three things have to be right, each of which fails silently otherwise:
  *
- *  1. ADC_CONVERSIONDATA_DR (what CubeMX generated) produces no DMA request
- *     at all. HAL_ADC_Start_DMA() does not check it, so the capture just
- *     never completes. The mode is switched to DMA one shot here.
+ *  1. ADC regular conversions must be routed to DMA. In DR mode the ADC
+ *     generates no DMA request at all and HAL_ADC_Start_DMA() does not warn,
+ *     so the capture just never completes. Checked, not patched.
  *  2. The D-cache is enabled: the DAC pattern must be cleaned before the DMA
  *     reads it, and the ADC buffer must be invalidated after the DMA wrote it,
  *     or the CPU reads stale lines.
  *  3. Both buffers are 32-byte aligned so the cache maintenance cannot touch
  *     neighbouring data.
- *
- *  After the dump TIM15 and the DAC DMA keep running, so PA4 stays a 10 kHz
- *  triangle for a scope check.
  * ========================================================================= */
-static void OC_TriangleDacAdcDump(void)
+static void OC_TriangleStart(void)
 {
-  ADC_ChannelConfTypeDef sConfig = {0};
   uint32_t i;
   uint32_t half;
   uint32_t pclk2;
   uint32_t timclk;
   uint32_t arr;
-  uint32_t t0;
-  uint32_t done;
 
   /* ---- 1. triangle pattern: 0..4095 then 4095..0 ---------------------- */
   half = OC_DAC_POINTS / 2U;
@@ -707,36 +708,22 @@ static void OC_TriangleDacAdcDump(void)
   }
   __HAL_TIM_SET_AUTORELOAD(&htim15, arr - 1U);
 
-  OC_UartPrintf("\r\n=== DAC triangle + ADC DMA capture ===\r\n");
-  OC_UartPrintf(" TIM15 %u Hz | DAC %u pts -> %u Hz | ADC %u pts\r\n",
-                (unsigned)OC_TRIG_HZ, (unsigned)OC_DAC_POINTS,
-                (unsigned)(OC_TRIG_HZ / OC_DAC_POINTS),
+  OC_UartPrintf(" DAC triangle : %u pts @ %u Hz = %u Hz on PA4\r\n",
+                (unsigned)OC_DAC_POINTS, (unsigned)OC_TRIG_HZ,
+                (unsigned)(OC_TRIG_HZ / OC_DAC_POINTS));
+  OC_UartPrintf(" ADC capture  : %u pts per block, DMA one shot\r\n",
                 (unsigned)OC_ADC_POINTS);
 
-  /* ---- 3. ADC regular conversions must go to DMA, not to DR ----------- */
-  hadc1.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DMA_ONESHOT;
-  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  /* Regular conversions must be routed to DMA. In DR mode the ADC generates
+   * no DMA request at all and a capture would silently never complete, so
+   * check what CubeMX generated instead of patching it behind its back. */
+  if (hadc1.Init.ConversionDataManagement == ADC_CONVERSIONDATA_DR)
   {
-    OC_UartPrintf(" ADC re-init FAILED\r\n");
-    return;
+    OC_UartPrintf(" WARNING: ADC ConversionDataManagement = DR, capture will not run\r\n");
   }
-  sConfig.Channel                = ADC_CHANNEL_19;
-  sConfig.Rank                   = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime           = ADC_SAMPLETIME_2CYCLES_5;
-  sConfig.SingleDiff             = ADC_SINGLE_ENDED;
-  sConfig.OffsetNumber           = ADC_OFFSET_NONE;
-  sConfig.Offset                 = 0U;
-  sConfig.OffsetSignedSaturation = DISABLE;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    OC_UartPrintf(" ADC channel config FAILED\r\n");
-    return;
-  }
-
   if (hadc1.DMA_Handle == NULL)
   {
-    OC_UartPrintf(" ADC DMA handle not linked\r\n");
-    return;
+    OC_UartPrintf(" WARNING: ADC DMA handle not linked\r\n");
   }
 
   if (HAL_TIM_Base_Start(&htim15) != HAL_OK)
@@ -745,7 +732,6 @@ static void OC_TriangleDacAdcDump(void)
     return;
   }
 
-  /* ---- 4. start the DAC first so the ADC captures a steady waveform --- */
   SCB_CleanDCache_by_Addr((uint32_t *)s_dac_buf, (int32_t)(OC_DAC_POINTS * 2U));
   if (HAL_DAC_Start_DMA(&hdac1, DAC_CHANNEL_1, (uint32_t *)s_dac_buf,
                         OC_DAC_POINTS, DAC_ALIGN_12B_R) != HAL_OK)
@@ -755,20 +741,25 @@ static void OC_TriangleDacAdcDump(void)
     return;
   }
   HAL_Delay(2U);                       /* let a couple of periods go by   */
+}
+
+/* One capture, then exactly OC_ADC_POINTS "index,value" lines and nothing
+ * else, so the host tool sees back-to-back clean blocks. Any failure stays
+ * silent on purpose: printing a diagnostic mid-stream would corrupt it. */
+static void OC_AdcCapturePrint(void)
+{
+  uint32_t i;
+  uint32_t t0;
+  uint32_t done = 0U;
 
   SCB_CleanInvalidateDCache_by_Addr((uint32_t *)s_adc_buf,
                                     (int32_t)(OC_ADC_POINTS * 2U));
   if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)s_adc_buf, OC_ADC_POINTS) != HAL_OK)
   {
-    OC_UartPrintf(" ADC DMA start FAILED\r\n");
-    (void)HAL_DAC_Stop_DMA(&hdac1, DAC_CHANNEL_1);
-    (void)HAL_TIM_Base_Stop(&htim15);
     return;
   }
 
-  /* ---- 5. 2048 conversions at 1 MSPS = 2.05 ms ------------------------ */
-  t0   = HAL_GetTick();
-  done = 0U;
+  t0 = HAL_GetTick();
   while ((HAL_GetTick() - t0) < 50U)
   {
     if (__HAL_DMA_GET_COUNTER(hadc1.DMA_Handle) == 0U)
@@ -778,23 +769,18 @@ static void OC_TriangleDacAdcDump(void)
     }
   }
   (void)HAL_ADC_Stop_DMA(&hadc1);
-
-  if (done == 0U)
-  {
-    OC_UartPrintf(" capture TIMEOUT - DMA counter stuck at %u\r\n",
-                  (unsigned)__HAL_DMA_GET_COUNTER(hadc1.DMA_Handle));
-    OC_UartPrintf(" (check ConversionDataManagement / DMA1_Stream1)\r\n");
-  }
-
   SCB_InvalidateDCache_by_Addr((uint32_t *)s_adc_buf,
                                (int32_t)(OC_ADC_POINTS * 2U));
 
-  /* ---- 6. dump "index,value" ----------------------------------------- */
+  if (done == 0U)
+  {
+    return;                            /* drop the block, never print junk */
+  }
+
   for (i = 0U; i < OC_ADC_POINTS; i++)
   {
     OC_UartPrintf("%u,%u\r\n", (unsigned)i, (unsigned)s_adc_buf[i]);
   }
-  OC_UartPrintf("=== end of capture (PA4 keeps the 10 kHz triangle) ===\r\n");
 }
 
 /* USER CODE END 0 */
@@ -869,13 +855,13 @@ int main(void)
   }
   /* --- one-shot performance snapshot (was per-loop, now boot only) ------ */
   OC_StressTest();
-  OC_MemTest();
-
+	HAL_Delay(1);
+	OC_MemTest();
   /* --- DAC / ADC bring-up: one conversion per code, no DMA -------------- */
-  OC_DacAdcLoopback();
+  //OC_DacAdcLoopback();
 
-  /* --- 10 kHz triangle out, 2048 points in, dumped as "index,value" ----- */
-  OC_TriangleDacAdcDump();
+  /* --- 10 kHz triangle on PA4: start once, keep running ----------------- */
+  OC_TriangleStart();
 
   /* USER CODE END 2 */
 
@@ -886,8 +872,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-		HAL_GPIO_TogglePin(LED_GPIO_Port,LED_Pin);   /* heartbeat only now    */
-		HAL_Delay(500U);
+		HAL_GPIO_TogglePin(LED_GPIO_Port,LED_Pin);   /* one toggle per block  */
+		OC_AdcCapturePrint();                        /* 2048 lines, repeat    */
   }
   /* USER CODE END 3 */
 }
