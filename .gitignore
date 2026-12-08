@@ -1,0 +1,33 @@
+# ---------------- Keil MDK build output ----------------
+MDK-ARM/Overclocking_STM32H7/
+MDK-ARM/RTE/
+MDK-ARM/*.uvguix.*
+MDK-ARM/oc_build.log
+
+# ---------------- compiler / linker artifacts ----------------
+*.o
+*.d
+*.crf
+*.axf
+*.hex
+*.map
+*.lnp
+*.dep
+*.lst
+*.sct
+*.iex
+*.build_log.htm
+
+# ---------------- unused CMSIS-DSP prebuilt libraries ----------------
+# 226 MB of prebuilt .a files for GCC/M0..M55. The Keil project does not
+# reference Drivers/CMSIS/DSP at all (not in the include path), and the AC6
+# build would use prebuilt/*.lib instead. Re-add from the Cube package if
+# CMSIS-DSP is ever wired into the project.
+Drivers/CMSIS/DSP/Lib/
+
+# ---------------- editor / OS ----------------
+.vscode/
+*.bak
+*~
+Thumbs.db
+desktop.ini
