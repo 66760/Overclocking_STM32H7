@@ -100,6 +100,18 @@
  * Anything that streams samples (FFT, FIR, averaging, audio chains) gains far
  * more from the D-cache than from the last 30 MHz of core clock.
  *
+ * DSP THROUGHPUT, measured at 700 MHz with I-cache + D-cache enabled
+ * (TIM15 gives 1 MHz on the DAC and ADC, PA4 looped to PA5):
+ *
+ *   2048-point real FFT, CMSIS-DSP arm_rfft_fast_f32, hardware float
+ *       101772 cycles = 145 us      min 100957 / max 105026 over a long run
+ *       49.7 cycles per point       -> about 6900 FFT/s
+ *
+ *   Filling 2048 samples at 1 MSPS takes 2048 us, so one FFT costs 7.1 % of
+ *   the CPU on a continuous stream and the rest of the chain (FIR, demod,
+ *   output) has plenty of room. The 145 us is what "the overclock bought" for
+ *   real DSP work - it is the number to compare when OC_PLL_N changes.
+ *
  * No software lever is left above 750 MHz: VOS0 is the highest regulator
  * setting and the flash latency is already tuned. Only cooling could move it.
  * ------------------------------------------------------------------------ */
@@ -1030,7 +1042,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
 		HAL_GPIO_TogglePin(LED_GPIO_Port,LED_Pin);   /* one toggle per block  */
 		OC_AdcCapturePrint();                        /* 2048 lines, repeat    */
-		HAL_Delay(1000);
+		HAL_Delay(500);
   }
   /* USER CODE END 3 */
 }
