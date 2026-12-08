@@ -135,12 +135,12 @@
 
 /* ---- FFT -----------------------------------------------------------------
  * One 2048-point real FFT per capture via CMSIS-DSP arm_rfft_fast_f32, timed
- * with DWT->CYCCNT. OC_FFT_REPORT_EVERY defeats nothing else: it only prints a
- * '#'-prefixed statistics line every N blocks so the data stream stays clean.
- * Set it to 0 for a completely silent stream.
+ * with DWT->CYCCNT. The statistics line is printed after every block; raise
+ * OC_FFT_REPORT_EVERY to thin it out, or set it to 0 for a completely silent
+ * stream (the '#' prefix keeps it out of the index,adc,fft rows either way).
  * ------------------------------------------------------------------------ */
 #define OC_FFT_N              2048U
-#define OC_FFT_REPORT_EVERY   16U
+#define OC_FFT_REPORT_EVERY   1U
 
 #if (OC_ADC_POINTS != OC_FFT_N)
 #error "the FFT length must match the capture length"
