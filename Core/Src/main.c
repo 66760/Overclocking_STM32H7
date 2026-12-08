@@ -29,6 +29,8 @@
 /* USER CODE BEGIN Includes */
 #include <stdarg.h>
 #include <stdio.h>
+#include <math.h>
+#include "arm_math.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -131,6 +133,19 @@
 #define OC_DAC_POINTS     100U        /* 1 MHz / 100 = 10 kHz triangle      */
 #define OC_ADC_POINTS     2048U       /* one capture                        */
 
+/* ---- FFT -----------------------------------------------------------------
+ * One 2048-point real FFT per capture via CMSIS-DSP arm_rfft_fast_f32, timed
+ * with DWT->CYCCNT. OC_FFT_REPORT_EVERY defeats nothing else: it only prints a
+ * '#'-prefixed statistics line every N blocks so the data stream stays clean.
+ * Set it to 0 for a completely silent stream.
+ * ------------------------------------------------------------------------ */
+#define OC_FFT_N              2048U
+#define OC_FFT_REPORT_EVERY   16U
+
+#if (OC_ADC_POINTS != OC_FFT_N)
+#error "the FFT length must match the capture length"
+#endif
+
 /* ---- memory path test ----------------------------------------------------
  * Everything else in this harness runs out of registers and the stack, and the
  * stack lives in DTCM (0x20000000) which is NOT on the AXI bus. So the CPU
@@ -182,6 +197,14 @@ static volatile uint32_t s_oc_sink;      /* benchmark side effect (anti-LICM) */
 
 static uint16_t s_dac_buf[OC_DAC_POINTS] __attribute__((aligned(32)));
 static uint16_t s_adc_buf[OC_ADC_POINTS] __attribute__((aligned(32)));
+
+static float32_t s_fft_in[OC_FFT_N]  __attribute__((aligned(32)));
+static float32_t s_fft_out[OC_FFT_N] __attribute__((aligned(32)));
+static float32_t s_fft_mag[OC_FFT_N] __attribute__((aligned(32)));
+static arm_rfft_fast_instance_f32 s_fft_inst;
+static uint32_t s_fft_cyc_min;
+static uint32_t s_fft_cyc_max;
+static uint32_t s_blk_count;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -199,6 +222,8 @@ static void OC_ClockApply(void);
 static uint32_t OC_AdcOnce(void);
 static void OC_DacAdcLoopback(void);
 static void OC_TriangleStart(void);
+static void OC_SysTickCheck(void);
+static void OC_FftInit(void);
 static void OC_AdcCapturePrint(void);
 /* USER CODE END PFP */
 
@@ -746,11 +771,90 @@ static void OC_TriangleStart(void)
 /* One capture, then exactly OC_ADC_POINTS "index,value" lines and nothing
  * else, so the host tool sees back-to-back clean blocks. Any failure stays
  * silent on purpose: printing a diagnostic mid-stream would corrupt it. */
+/* ===========================================================================
+ *  Is SysTick really ticking at 1 ms after the overclock?
+ *
+ *  HAL_Init() loads SysTick from SystemCoreClock, which at that moment is the
+ *  64 MHz HSI. Every HAL_RCC_ClockConfig() call re-runs HAL_InitTick() after
+ *  recomputing SystemCoreClock from the RCC registers, and OC_ClockApply()
+ *  ends with exactly such a call, so the reload should end up at 700000-1.
+ *
+ *  Measure instead of trusting: DWT counts real CPU cycles, so cycles per tick
+ *  must equal SystemCoreClock / 1000. If SysTick had been left loaded for a
+ *  lower frequency, the ratio would come out short by exactly that factor and
+ *  every HAL_Delay() would run fast.
+ * ========================================================================= */
+static void OC_SysTickCheck(void)
+{
+  uint32_t tick0;
+  uint32_t tick1;
+  uint32_t cyc0;
+  uint32_t cyc1;
+  uint32_t ticks;
+  uint32_t cyc;
+  uint32_t cyc_per_tick;
+  uint32_t assumed_mhz;
+  uint32_t core_mhz;
+
+  tick0 = HAL_GetTick();
+  cyc0  = DWT->CYCCNT;
+  HAL_Delay(100U);
+  cyc1  = DWT->CYCCNT;
+  tick1 = HAL_GetTick();
+
+  ticks = tick1 - tick0;
+  cyc   = cyc1 - cyc0;
+  if (ticks == 0U)
+  {
+    ticks = 1U;
+  }
+
+  cyc_per_tick = cyc / ticks;
+  assumed_mhz  = cyc_per_tick / 1000U;          /* what SysTick believes */
+  core_mhz     = SystemCoreClock / 1000000U;    /* what the RCC really does */
+
+  OC_UartPrintf(" SysTick      : HAL_Delay(100) = %u ticks, %u cycles\r\n",
+                (unsigned)ticks, (unsigned)cyc);
+  OC_UartPrintf("                %u cyc/tick -> SysTick assumes %u MHz, "
+                "SystemCoreClock %u MHz  %s\r\n",
+                (unsigned)cyc_per_tick, (unsigned)assumed_mhz,
+                (unsigned)core_mhz,
+                ((assumed_mhz + 2U >= core_mhz) &&
+                 (assumed_mhz <= core_mhz + 2U)) ? "OK" : "MISMATCH");
+}
+
+/* One-time CMSIS-DSP setup. arm_rfft_fast_init_f32() only fills the instance
+ * struct (twiddle tables live in the library), so this costs RAM only. */
+static void OC_FftInit(void)
+{
+  s_fft_cyc_min = 0xFFFFFFFFU;
+  s_fft_cyc_max = 0U;
+  s_blk_count   = 0U;
+
+  if (arm_rfft_fast_init_f32(&s_fft_inst, (uint16_t)OC_FFT_N) != ARM_MATH_SUCCESS)
+  {
+    OC_UartPrintf(" FFT init FAILED for %u points\r\n", (unsigned)OC_FFT_N);
+  }
+}
+
+/* One capture, one 2048-point real FFT, then exactly OC_FFT_N lines of
+ * "index,adc,fft" and nothing else, so the host tool sees back-to-back clean
+ * blocks. Any failure stays silent on purpose: a diagnostic printed mid-stream
+ * would corrupt it.
+ *
+ * arm_rfft_fast_f32 packs the spectrum as [0]=DC real, [1]=Nyquist real and
+ * then interleaved (re,im) for bins 1..N/2-1. Only 1024 bins are unique for a
+ * real input, so bins 1..1023 are mirrored into 1025..2047 to fill all 2048
+ * columns. Magnitudes are divided by N/2 so a full-scale component reads back
+ * in ADC counts. */
 static void OC_AdcCapturePrint(void)
 {
   uint32_t i;
   uint32_t t0;
   uint32_t done = 0U;
+  uint32_t cyc0;
+  uint32_t fft_cyc;
+  float32_t scale;
 
   SCB_CleanInvalidateDCache_by_Addr((uint32_t *)s_adc_buf,
                                     (int32_t)(OC_ADC_POINTS * 2U));
@@ -777,9 +881,57 @@ static void OC_AdcCapturePrint(void)
     return;                            /* drop the block, never print junk */
   }
 
-  for (i = 0U; i < OC_ADC_POINTS; i++)
+  /* ---- FFT, timed with the DWT cycle counter -------------------------- */
+  for (i = 0U; i < OC_FFT_N; i++)
   {
-    OC_UartPrintf("%u,%u\r\n", (unsigned)i, (unsigned)s_adc_buf[i]);
+    s_fft_in[i] = (float32_t)s_adc_buf[i];
+  }
+
+  cyc0 = DWT->CYCCNT;
+  arm_rfft_fast_f32(&s_fft_inst, s_fft_in, s_fft_out, 0U);
+  fft_cyc = DWT->CYCCNT - cyc0;
+
+  if (fft_cyc < s_fft_cyc_min)
+  {
+    s_fft_cyc_min = fft_cyc;
+  }
+  if (fft_cyc > s_fft_cyc_max)
+  {
+    s_fft_cyc_max = fft_cyc;
+  }
+
+  /* ---- magnitudes, normalised and mirrored into 2048 columns ---------- */
+  s_fft_mag[0] = fabsf(s_fft_out[0]);
+  arm_cmplx_mag_f32(&s_fft_out[2], &s_fft_mag[1], OC_FFT_N / 2U - 1U);
+  s_fft_mag[OC_FFT_N / 2U] = fabsf(s_fft_out[1]);
+  for (i = 1U; i < (OC_FFT_N / 2U); i++)
+  {
+    s_fft_mag[OC_FFT_N - i] = s_fft_mag[i];
+  }
+
+  scale = 1.0f / (float32_t)(OC_FFT_N / 2U);
+  for (i = 0U; i < OC_FFT_N; i++)
+  {
+    s_fft_mag[i] *= scale;
+  }
+
+  /* ---- one clean block ------------------------------------------------ */
+  for (i = 0U; i < OC_FFT_N; i++)
+  {
+    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
+                  (unsigned)s_adc_buf[i],
+                  (unsigned)(s_fft_mag[i] + 0.5f));
+  }
+
+  s_blk_count++;
+  if ((OC_FFT_REPORT_EVERY != 0U) &&
+      ((s_blk_count == 1U) || ((s_blk_count % OC_FFT_REPORT_EVERY) == 0U)))
+  {
+    OC_UartPrintf("#fft %u pt blk %u: %u cyc = %u us | min %u max %u\r\n",
+                  (unsigned)OC_FFT_N, (unsigned)s_blk_count,
+                  (unsigned)fft_cyc,
+                  (unsigned)(fft_cyc / (SystemCoreClock / 1000000U)),
+                  (unsigned)s_fft_cyc_min, (unsigned)s_fft_cyc_max);
   }
 }
 
@@ -840,6 +992,7 @@ int main(void)
   /* --- overclock bring-up / verification -------------------------------- */
   OC_TestInit();                /* DWT cycle counter + benchmark seed       */
   OC_ReportClock();             /* clock tree read back from the RCC regs   */
+  OC_SysTickCheck();            /* is the 1 ms time base still 1 ms?        */
 
   {
     uint32_t st = OC_SelfTest();
@@ -863,6 +1016,9 @@ int main(void)
   /* --- 10 kHz triangle on PA4: start once, keep running ----------------- */
   OC_TriangleStart();
 
+  /* --- CMSIS-DSP FFT instance ------------------------------------------ */
+  OC_FftInit();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -874,6 +1030,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
 		HAL_GPIO_TogglePin(LED_GPIO_Port,LED_Pin);   /* one toggle per block  */
 		OC_AdcCapturePrint();                        /* 2048 lines, repeat    */
+		HAL_Delay(1000);
   }
   /* USER CODE END 3 */
 }

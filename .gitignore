@@ -19,11 +19,15 @@ MDK-ARM/oc_build.log
 *.build_log.htm
 
 # ---------------- unused CMSIS-DSP prebuilt libraries ----------------
-# 226 MB of prebuilt .a files for GCC/M0..M55. The Keil project does not
-# reference Drivers/CMSIS/DSP at all (not in the include path), and the AC6
-# build would use prebuilt/*.lib instead. Re-add from the Cube package if
-# CMSIS-DSP is ever wired into the project.
-Drivers/CMSIS/DSP/Lib/
+# The other toolchains' builds are dead weight; the AC6 library is linked by
+# the Keil project (see the Drivers/CMSIS/DSP group) so it must be kept.
+Drivers/CMSIS/DSP/Lib/GCC/
+Drivers/CMSIS/DSP/Lib/IAR/
+Drivers/CMSIS/DSP/Lib/ARM/*.lib
+!Drivers/CMSIS/DSP/Lib/ARM/arm_cortexM7lfdp_math.lib
+Drivers/CMSIS/DSP/DSP_Lib_TestSuite/
+Drivers/CMSIS/DSP/Examples/
+Drivers/CMSIS/DSP/PythonWrapper/
 
 # ---------------- editor / OS ----------------
 .vscode/
