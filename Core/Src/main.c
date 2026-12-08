@@ -121,6 +121,16 @@
 #define OC_LOOP_DELAY_MS  200UL       /* idle part of one report period      */
 #define OC_DAC_SETTLE_MS  20UL        /* DAC/ADC settling between points     */
 
+/* ---- triangle + DMA capture ---------------------------------------------
+ * TIM15 TRGO drives both converters. The trigger is set to OC_TRIG_HZ at run
+ * time, so 100 DAC points per period give exactly 10 kHz.
+ * Both buffers are 32-byte aligned because the D-cache is enabled and DMA
+ * buffers need cache maintenance.
+ * ------------------------------------------------------------------------ */
+#define OC_TRIG_HZ        1000000UL   /* TIM15 update rate                  */
+#define OC_DAC_POINTS     100U        /* 1 MHz / 100 = 10 kHz triangle      */
+#define OC_ADC_POINTS     2048U       /* one capture                        */
+
 /* ---- memory path test ----------------------------------------------------
  * Everything else in this harness runs out of registers and the stack, and the
  * stack lives in DTCM (0x20000000) which is NOT on the AXI bus. So the CPU
@@ -169,6 +179,9 @@
 static char s_oc_line[192];              /* UART formatting buffer            */
 static volatile uint32_t s_oc_seed;      /* benchmark seed, read at run time  */
 static volatile uint32_t s_oc_sink;      /* benchmark side effect (anti-LICM) */
+
+static uint16_t s_dac_buf[OC_DAC_POINTS] __attribute__((aligned(32)));
+static uint16_t s_adc_buf[OC_ADC_POINTS] __attribute__((aligned(32)));
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -185,6 +198,7 @@ static void OC_MemTest(void);
 static void OC_ClockApply(void);
 static uint32_t OC_AdcOnce(void);
 static void OC_DacAdcLoopback(void);
+static void OC_TriangleDacAdcDump(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -641,6 +655,148 @@ static void OC_DacAdcLoopback(void)
   OC_UartPrintf("===========================\r\n");
 }
 
+/* ===========================================================================
+ *  10 kHz triangle on PA4 (DAC + circular DMA), sampled by ADC1 into 2048
+ *  points (DMA one shot), then dumped as "index,value".
+ *
+ *  TIM15 TRGO drives both converters. The reload is recomputed at run time so
+ *  the trigger is exactly OC_TRIG_HZ whatever the PLL is set to; 100 triangle
+ *  points per period therefore give exactly 10 kHz.
+ *
+ *  Three things have to be right, each of which fails silently otherwise:
+ *
+ *  1. ADC_CONVERSIONDATA_DR (what CubeMX generated) produces no DMA request
+ *     at all. HAL_ADC_Start_DMA() does not check it, so the capture just
+ *     never completes. The mode is switched to DMA one shot here.
+ *  2. The D-cache is enabled: the DAC pattern must be cleaned before the DMA
+ *     reads it, and the ADC buffer must be invalidated after the DMA wrote it,
+ *     or the CPU reads stale lines.
+ *  3. Both buffers are 32-byte aligned so the cache maintenance cannot touch
+ *     neighbouring data.
+ *
+ *  After the dump TIM15 and the DAC DMA keep running, so PA4 stays a 10 kHz
+ *  triangle for a scope check.
+ * ========================================================================= */
+static void OC_TriangleDacAdcDump(void)
+{
+  ADC_ChannelConfTypeDef sConfig = {0};
+  uint32_t i;
+  uint32_t half;
+  uint32_t pclk2;
+  uint32_t timclk;
+  uint32_t arr;
+  uint32_t t0;
+  uint32_t done;
+
+  /* ---- 1. triangle pattern: 0..4095 then 4095..0 ---------------------- */
+  half = OC_DAC_POINTS / 2U;
+  for (i = 0U; i < half; i++)
+  {
+    uint16_t v = (uint16_t)((i * 4095U) / (half - 1U));
+    s_dac_buf[i]        = v;
+    s_dac_buf[half + i] = (uint16_t)(4095U - v);
+  }
+
+  /* ---- 2. TIM15 reload for an exact OC_TRIG_HZ ------------------------ */
+  pclk2  = HAL_RCC_GetPCLK2Freq();
+  timclk = (pclk2 == HAL_RCC_GetHCLKFreq()) ? pclk2 : (pclk2 * 2U);
+  arr    = (timclk + (OC_TRIG_HZ / 2U)) / OC_TRIG_HZ;
+  if (arr == 0U)
+  {
+    arr = 1U;
+  }
+  __HAL_TIM_SET_AUTORELOAD(&htim15, arr - 1U);
+
+  OC_UartPrintf("\r\n=== DAC triangle + ADC DMA capture ===\r\n");
+  OC_UartPrintf(" TIM15 %u Hz | DAC %u pts -> %u Hz | ADC %u pts\r\n",
+                (unsigned)OC_TRIG_HZ, (unsigned)OC_DAC_POINTS,
+                (unsigned)(OC_TRIG_HZ / OC_DAC_POINTS),
+                (unsigned)OC_ADC_POINTS);
+
+  /* ---- 3. ADC regular conversions must go to DMA, not to DR ----------- */
+  hadc1.Init.ConversionDataManagement = ADC_CONVERSIONDATA_DMA_ONESHOT;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    OC_UartPrintf(" ADC re-init FAILED\r\n");
+    return;
+  }
+  sConfig.Channel                = ADC_CHANNEL_19;
+  sConfig.Rank                   = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime           = ADC_SAMPLETIME_2CYCLES_5;
+  sConfig.SingleDiff             = ADC_SINGLE_ENDED;
+  sConfig.OffsetNumber           = ADC_OFFSET_NONE;
+  sConfig.Offset                 = 0U;
+  sConfig.OffsetSignedSaturation = DISABLE;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    OC_UartPrintf(" ADC channel config FAILED\r\n");
+    return;
+  }
+
+  if (hadc1.DMA_Handle == NULL)
+  {
+    OC_UartPrintf(" ADC DMA handle not linked\r\n");
+    return;
+  }
+
+  if (HAL_TIM_Base_Start(&htim15) != HAL_OK)
+  {
+    OC_UartPrintf(" TIM15 start FAILED\r\n");
+    return;
+  }
+
+  /* ---- 4. start the DAC first so the ADC captures a steady waveform --- */
+  SCB_CleanDCache_by_Addr((uint32_t *)s_dac_buf, (int32_t)(OC_DAC_POINTS * 2U));
+  if (HAL_DAC_Start_DMA(&hdac1, DAC_CHANNEL_1, (uint32_t *)s_dac_buf,
+                        OC_DAC_POINTS, DAC_ALIGN_12B_R) != HAL_OK)
+  {
+    OC_UartPrintf(" DAC DMA start FAILED\r\n");
+    (void)HAL_TIM_Base_Stop(&htim15);
+    return;
+  }
+  HAL_Delay(2U);                       /* let a couple of periods go by   */
+
+  SCB_CleanInvalidateDCache_by_Addr((uint32_t *)s_adc_buf,
+                                    (int32_t)(OC_ADC_POINTS * 2U));
+  if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)s_adc_buf, OC_ADC_POINTS) != HAL_OK)
+  {
+    OC_UartPrintf(" ADC DMA start FAILED\r\n");
+    (void)HAL_DAC_Stop_DMA(&hdac1, DAC_CHANNEL_1);
+    (void)HAL_TIM_Base_Stop(&htim15);
+    return;
+  }
+
+  /* ---- 5. 2048 conversions at 1 MSPS = 2.05 ms ------------------------ */
+  t0   = HAL_GetTick();
+  done = 0U;
+  while ((HAL_GetTick() - t0) < 50U)
+  {
+    if (__HAL_DMA_GET_COUNTER(hadc1.DMA_Handle) == 0U)
+    {
+      done = 1U;
+      break;
+    }
+  }
+  (void)HAL_ADC_Stop_DMA(&hadc1);
+
+  if (done == 0U)
+  {
+    OC_UartPrintf(" capture TIMEOUT - DMA counter stuck at %u\r\n",
+                  (unsigned)__HAL_DMA_GET_COUNTER(hadc1.DMA_Handle));
+    OC_UartPrintf(" (check ConversionDataManagement / DMA1_Stream1)\r\n");
+  }
+
+  SCB_InvalidateDCache_by_Addr((uint32_t *)s_adc_buf,
+                               (int32_t)(OC_ADC_POINTS * 2U));
+
+  /* ---- 6. dump "index,value" ----------------------------------------- */
+  for (i = 0U; i < OC_ADC_POINTS; i++)
+  {
+    OC_UartPrintf("%u,%u\r\n", (unsigned)i, (unsigned)s_adc_buf[i]);
+  }
+  OC_UartPrintf("=== end of capture (PA4 keeps the 10 kHz triangle) ===\r\n");
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -711,10 +867,15 @@ int main(void)
                     (unsigned int)st);
     }
   }
+  /* --- one-shot performance snapshot (was per-loop, now boot only) ------ */
+  OC_StressTest();
+  OC_MemTest();
+
   /* --- DAC / ADC bring-up: one conversion per code, no DMA -------------- */
   OC_DacAdcLoopback();
 
-  OC_UartPrintf("\r\n[run] blocks |    cycles |   cyc/it | throughput | checksum\r\n");
+  /* --- 10 kHz triangle out, 2048 points in, dumped as "index,value" ----- */
+  OC_TriangleDacAdcDump();
 
   /* USER CODE END 2 */
 
@@ -725,10 +886,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-		HAL_GPIO_TogglePin(LED_GPIO_Port,LED_Pin);   /* heartbeat: alive      */
-		OC_StressTest();                             /* ~800 ms full load     */
-		OC_MemTest();                                /* AXI SRAM path check   */
-		HAL_Delay(OC_LOOP_DELAY_MS);                 /* ~1 s report period    */
+		HAL_GPIO_TogglePin(LED_GPIO_Port,LED_Pin);   /* heartbeat only now    */
+		HAL_Delay(500U);
   }
   /* USER CODE END 3 */
 }
