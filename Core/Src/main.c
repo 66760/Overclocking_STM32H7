@@ -109,8 +109,25 @@
  *
  *   Filling 2048 samples at 1 MSPS takes 2048 us, so one FFT costs 7.1 % of
  *   the CPU on a continuous stream and the rest of the chain (FIR, demod,
- *   output) has plenty of room. The 145 us is what "the overclock bought" for
- *   real DSP work - it is the number to compare when OC_PLL_N changes.
+ *   output) has plenty of room.
+ *
+ * HOW IT SCALES WITH THE CORE CLOCK, measured on a scope against the PE2
+ * marker (pulse width = duration of arm_rfft_fast_f32):
+ *
+ *     core      measured        implied cycles     vs 700 MHz
+ *     600 MHz   171..173 us     103,200            0.996
+ *     660 MHz   156..157 us     103,290            0.997
+ *     700 MHz   147..149 us     103,600            1.000
+ *
+ *   The implied cycle count is flat within 0.4 %, so this FFT is purely compute
+ *   bound: there is no memory bottleneck to absorb the gain and every MHz of
+ *   core clock turns straight into FFT throughput. Extrapolating, the stock
+ *   480 MHz build would need about 216 us - the overclock is worth 1.46x on
+ *   real DSP work.
+ *
+ *   Note the diminishing return: 600 -> 660 MHz buys 9.9 %, 660 -> 700 MHz
+ *   only 5.7 %. Given that 710 MHz died after 1036 reports, 660..680 is the
+ *   sane working range if long-term reliability matters more than 6 %.
  *
  * No software lever is left above 750 MHz: VOS0 is the highest regulator
  * setting and the flash latency is already tuned. Only cooling could move it.
