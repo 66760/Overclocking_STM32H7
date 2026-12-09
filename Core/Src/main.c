@@ -99,11 +99,33 @@
  *    fixed, 700 MHz with I-cache + D-cache ran for over an hour of continuous
  *    ADC/FFT/UART load without a fault.
  *
- * FINAL STATE: 700 MHz, HPRE /2, FLASH_LATENCY_7, I-cache + D-cache + MPU,
+ * FINAL STATE: 700 MHz, HPRE /2, FLASH_LATENCY_4, I-cache + D-cache + MPU,
  * ADC3 on the internal temperature sensor, 2048-point CMSIS-DSP FFT per block.
  * Verified 1 h+. For a delivered product still back off to 660..680 and soak
  * for hours: AXI at 350 MHz runs 46 % over the 240 MHz spec and that is the
  * part with no measurement backing its long-term reliability.
+ *
+ * FLASH LATENCY, measured with the fetch stress test (see OC_FetchStressTest):
+ *
+ *     FLASH_WS   line delay   cyc/pass   result
+ *     2          8.6 ns       --         HardFault
+ *     3         11.4 ns       36,734     checksum OK
+ *     4         14.3 ns       40,367     checksum OK
+ *     7         22.9 ns       49,893     checksum OK
+ *
+ *   The three passing points fit T = 23,575 + 1,645 x (line delay in CPU
+ *   cycles) to within 0.9 %, which says the fetch time is dominated purely by
+ *   the configured wait states. Failing at 2 WS and passing at 3 WS brackets
+ *   the real array access time between 8.6 and 11.4 ns, i.e. the family
+ *   datasheet number behind CubeMX's 4 WS at 240 MHz (20.8 ns) is at least 2x
+ *   conservative for this die. 4 WS therefore leaves 25..67 % margin, 3 WS
+ *   leaves 0..33 % - do not ship 3.
+ *
+ *   The 19 % that 4 WS buys over 7 WS is a fetch-only figure: this test runs
+ *   48.5 KB of code straight through with zero reuse, which no real program
+ *   does. The same change is worth 2.7 % on the FFT, because real code loops
+ *   and the I-cache hides the latency. Judge FLASH_LATENCY with the checksum,
+ *   not with cyc/pass.
  *
  * Caches are worth more than the clock for DSP work (measured on this board):
  *   750/4 no cache : 235 MB/s
@@ -145,12 +167,15 @@
  * No software lever is left above 750 MHz: VOS0 is the highest regulator
  * setting and the flash latency is already tuned. Only cooling could move it.
  * ------------------------------------------------------------------------ */
-#define OC_PLL_N         140U//140U
+#define OC_PLL_N         140U
 
-/* FLASH wait states are counted in HCLK cycles, so the right value depends on
- * the HPRE divider below, not on the CPU frequency:
- *   HPRE = /2, 710 MHz -> HCLK 355 MHz (2.8 ns) -> 7..8 WS
- *   HPRE = /4, 750 MHz -> HCLK 187.5 MHz (5.3 ns) -> 3..4 WS              */
+/* FLASH wait states are counted in HCLK cycles, not in CPU cycles, so the
+ * value depends on the HPRE divider below rather than on the CPU frequency:
+ *   HPRE = /2, 700 MHz -> HCLK 350 MHz -> 7 WS is the datasheet-safe value,
+ *                        4 WS is what this die was measured to take (see the
+ *                        FLASH LATENCY table at the top of this file - the
+ *                        fetch stress test fails at 2 WS and passes from 3)
+ *   HPRE = /4, 750 MHz -> HCLK 187.5 MHz -> 3..4 WS                       */
 #define OC_FLASH_WS      FLASH_LATENCY_4
 
 /* HCLK divider: /2 gives AXI = SYSCLK/2 (over the 240 MHz spec above 480 MHz),
