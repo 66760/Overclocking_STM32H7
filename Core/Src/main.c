@@ -171,6 +171,28 @@
 #define OC_FFT_N              2048U
 #define OC_FFT_REPORT_EVERY   1U
 
+/* ---- temperature and fundamental -----------------------------------------
+ * A 16-bit conversion costs sampling + 8.5 ADC clocks; OC_ADC_CONV_CLKS is
+ * that total for the CubeMX sampling time (16.5 + 8.5). It only feeds the
+ * "what is the real sample rate" estimate, so keep it in sync if the sampling
+ * time in the .ioc changes.
+ *
+ * OC_F0_MIN_HZ ignores DC and the low bins it smears over: with a rectangular
+ * window the DC term leaks into the first few bins and would otherwise win the
+ * peak search every single time.
+ * ------------------------------------------------------------------------ */
+#define OC_ADC_CONV_CLKS      25U
+#define OC_F0_MIN_HZ          2000U
+#define OC_F0_MIN_MAG         100.0f
+
+/* DS temperature sensor calibration: TS_CAL1 at 30 C, TS_CAL2 at 110 C on
+ * revision Y and 130 C on revision V, both 16-bit codes taken at VDDA 3.3 V -
+ * which is what a 16-bit ADC3 gives here. */
+#define OC_TS_CAL1   (*(volatile uint16_t *)0x1FF1E820UL)
+#define OC_TS_CAL2   (*(volatile uint16_t *)0x1FF1E840UL)
+#define OC_TS_CAL1_C      30
+#define OC_TS_CAL2_C      ((((DBGMCU->IDCODE) >> 16) <= 0x1003U) ? 110 : 130)
+
 #if (OC_ADC_POINTS != OC_FFT_N)
 #error "the FFT length must match the capture length"
 #endif
@@ -248,10 +270,12 @@ static arm_rfft_fast_instance_f32 s_fft_inst;
 static uint32_t s_fft_cyc_min;
 static uint32_t s_fft_cyc_max;
 static uint32_t s_blk_count;
+static uint32_t s_adc_fs_hz;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
+void PeriphCommonClock_Config(void);
 static void MPU_Config(void);
 /* USER CODE BEGIN PFP */
 static void OC_UartPrintf(const char *fmt, ...);
@@ -267,6 +291,10 @@ static void OC_DacAdcLoopback(void);
 static void OC_TriangleStart(void);
 static void OC_SysTickCheck(void);
 static void OC_FftInit(void);
+static uint32_t OC_AdcSampleRate(void);
+static uint32_t OC_ReadTempRaw(void);
+static int32_t  OC_RawToTemp_x10(uint32_t raw);
+static uint32_t OC_FindF0_x10(uint32_t fs_hz);
 static void OC_AdcCapturePrint(void);
 /* USER CODE END PFP */
 
@@ -873,11 +901,173 @@ static void OC_FftInit(void)
   s_fft_cyc_min = 0xFFFFFFFFU;
   s_fft_cyc_max = 0U;
   s_blk_count   = 0U;
+  s_adc_fs_hz   = OC_AdcSampleRate();
+
+  OC_UartPrintf(" ADC1 sample rate : %u Hz (trigger %u Hz requested)\r\n",
+                (unsigned)s_adc_fs_hz, (unsigned)OC_TRIG_HZ);
+  if (s_adc_fs_hz != (uint32_t)OC_TRIG_HZ)
+  {
+    OC_UartPrintf("   note: the ADC is conversion limited at this clock, so\r\n"
+                  "   f0 and the bin grid use %u Hz, not %u Hz\r\n",
+                  (unsigned)s_adc_fs_hz, (unsigned)OC_TRIG_HZ);
+  }
 
   if (arm_rfft_fast_init_f32(&s_fft_inst, (uint16_t)OC_FFT_N) != ARM_MATH_SUCCESS)
   {
     OC_UartPrintf(" FFT init FAILED for %u points\r\n", (unsigned)OC_FFT_N);
   }
+}
+
+/* ===========================================================================
+ *  What does the ADC really sample at?
+ *
+ *  TIM15 asks for OC_TRIG_HZ, but one 16-bit conversion needs OC_ADC_CONV_CLKS
+ *  ADC clocks and a trigger that arrives while the ADC is still converting is
+ *  silently dropped. So the real rate is the lower of the trigger rate and the
+ *  conversion rate - and the ADC clock depends on the CubeMX clock tree, which
+ *  is decoded here from ADC_CCR (CKMODE + PRESC) instead of being hard coded.
+ *
+ *  This matters: with the ADC kernel clock at PLL2P/64 = 1.5625 MHz a 16-bit
+ *  conversion takes 16 us, so the real rate is 62.5 kSPS and not 1 MSPS. The
+ *  frequency axis of the FFT - and therefore f0 - would be off by 16x if the
+ *  trigger rate were assumed.
+ * ========================================================================= */
+static uint32_t OC_AdcSampleRate(void)
+{
+  static const uint32_t presc_div[12] =
+  {
+    1U, 2U, 4U, 6U, 8U, 10U, 12U, 16U, 32U, 64U, 128U, 256U
+  };
+  uint32_t ccr    = ADC12_COMMON->CCR;
+  uint32_t ckmode = (ccr & ADC_CCR_CKMODE_Msk) >> ADC_CCR_CKMODE_Pos;
+  uint32_t presc  = (ccr & ADC_CCR_PRESC_Msk)  >> ADC_CCR_PRESC_Pos;
+  uint32_t f_adc;
+  uint32_t f_conv;
+
+  if (ckmode != 0U)
+  {
+    /* synchronous: CKMODE 1/2/3 selects HCLK divider 1/2/4 */
+    f_adc = HAL_RCC_GetHCLKFreq() / ((ckmode == 1U) ? 1U :
+                                     (ckmode == 2U) ? 2U : 4U);
+  }
+  else
+  {
+    uint32_t ker = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_ADC);
+    f_adc = (presc < 12U) ? (ker / presc_div[presc]) : 0U;
+  }
+
+  if (f_adc == 0U)
+  {
+    return (uint32_t)OC_TRIG_HZ;
+  }
+
+  f_conv = f_adc / OC_ADC_CONV_CLKS;
+  if (f_conv == 0U)
+  {
+    f_conv = 1U;
+  }
+
+  return (f_conv < (uint32_t)OC_TRIG_HZ) ? f_conv : (uint32_t)OC_TRIG_HZ;
+}
+
+/* One polling conversion on ADC3, which is the only ADC wired to the internal
+ * temperature sensor. Returns 0xFFFFFFFF on any HAL error. */
+static uint32_t OC_ReadTempRaw(void)
+{
+  uint32_t raw = 0xFFFFFFFFUL;
+
+  if (HAL_ADC_Start(&hadc3) == HAL_OK)
+  {
+    if (HAL_ADC_PollForConversion(&hadc3, 20U) == HAL_OK)
+    {
+      raw = HAL_ADC_GetValue(&hadc3);
+    }
+    (void)HAL_ADC_Stop(&hadc3);
+  }
+  return raw;
+}
+
+/* Linear interpolation between the two factory calibration points.
+ * Returns temperature in 0.1 C. */
+static int32_t OC_RawToTemp_x10(uint32_t raw)
+{
+  int32_t cal1;
+  int32_t cal2;
+  int32_t span;
+
+  cal1 = (int32_t)OC_TS_CAL1;
+  cal2 = (int32_t)OC_TS_CAL2;
+  span = cal2 - cal1;
+  if (span == 0)
+  {
+    return 0;
+  }
+
+  return ((int32_t)OC_TS_CAL1_C * 10) +
+         (((int32_t)raw - cal1) * (int32_t)((OC_TS_CAL2_C - OC_TS_CAL1_C) * 10)) /
+         span;
+}
+
+/* Fundamental from the magnitude spectrum: skip everything below
+ * OC_F0_MIN_HZ, take the largest remaining bin and refine it with a
+ * three-point parabolic fit so the answer is not stuck on the 488 Hz bin
+ * grid. Returns frequency in 0.1 Hz, or 0 when nothing stands out. */
+static uint32_t OC_FindF0_x10(uint32_t fs_hz)
+{
+  uint32_t k;
+  uint32_t kmin;
+  uint32_t kmax;
+  float32_t a;
+  float32_t b;
+  float32_t c;
+  float32_t den;
+  float32_t off;
+  float32_t f;
+
+  kmin = (OC_F0_MIN_HZ * OC_FFT_N) / fs_hz;      /* first usable bin */
+  if (kmin < 1U)
+  {
+    kmin = 1U;
+  }
+  if (kmin > ((OC_FFT_N / 2U) - 2U))
+  {
+    return 0U;
+  }
+
+  kmax = kmin;
+  for (k = kmin; k < (OC_FFT_N / 2U); k++)
+  {
+    if (s_fft_mag[k] > s_fft_mag[kmax])
+    {
+      kmax = k;
+    }
+  }
+
+  if (s_fft_mag[kmax] < OC_F0_MIN_MAG)
+  {
+    return 0U;                                   /* no signal above the floor */
+  }
+
+  a   = s_fft_mag[kmax - 1U];
+  b   = s_fft_mag[kmax];
+  c   = s_fft_mag[kmax + 1U];
+  den = a - (2.0f * b) + c;
+  off = 0.0f;
+  if (den < 0.0f)                                /* true peak => den < 0 */
+  {
+    off = (0.5f * (a - c)) / den;
+    if (off > 0.5f)
+    {
+      off = 0.5f;
+    }
+    if (off < -0.5f)
+    {
+      off = -0.5f;
+    }
+  }
+
+  f = ((float32_t)kmax + off) * ((float32_t)fs_hz / (float32_t)OC_FFT_N);
+  return (uint32_t)((f * 10.0f) + 0.5f);
 }
 
 /* One capture, one 2048-point real FFT, then exactly OC_FFT_N lines of
@@ -964,22 +1154,31 @@ static void OC_AdcCapturePrint(void)
   }
 
   /* ---- one clean block ------------------------------------------------ */
-  for (i = 0U; i < OC_FFT_N; i++)
-  {
-    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
-                  (unsigned)s_adc_buf[i],
-                  (unsigned)(s_fft_mag[i] + 0.5f));
-  }
+//  for (i = 0U; i < OC_FFT_N; i++)
+//  {
+//    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
+//                  (unsigned)s_adc_buf[i],
+//                  (unsigned)(s_fft_mag[i] + 0.5f));
+//  }
 
   s_blk_count++;
   if ((OC_FFT_REPORT_EVERY != 0U) &&
       ((s_blk_count == 1U) || ((s_blk_count % OC_FFT_REPORT_EVERY) == 0U)))
   {
-    OC_UartPrintf("#fft %u pt blk %u: %u cyc = %u us | min %u max %u\r\n",
+    uint32_t traw = OC_ReadTempRaw();
+    int32_t  t10  = (traw > 65535U) ? 0 : OC_RawToTemp_x10(traw);
+    uint32_t f0   = OC_FindF0_x10(s_adc_fs_hz);
+    uint32_t tf   = (uint32_t)((t10 < 0) ? -t10 : t10) % 10U;
+
+    OC_UartPrintf("#fft %u pt blk %u: %u cyc = %u us | min %u max %u"
+                  " | T %d.%u C | f0 %u.%u Hz | fs %u Hz\r\n",
                   (unsigned)OC_FFT_N, (unsigned)s_blk_count,
                   (unsigned)fft_cyc,
                   (unsigned)(fft_cyc / (SystemCoreClock / 1000000U)),
-                  (unsigned)s_fft_cyc_min, (unsigned)s_fft_cyc_max);
+                  (unsigned)s_fft_cyc_min, (unsigned)s_fft_cyc_max,
+                  (int)(t10 / 10), (unsigned)tf,
+                  (unsigned)(f0 / 10U), (unsigned)(f0 % 10U),
+                  (unsigned)s_adc_fs_hz);
   }
 }
 
@@ -1019,6 +1218,9 @@ int main(void)
   /* Configure the system clock */
   SystemClock_Config();
 
+  /* Configure the peripherals common clocks */
+  PeriphCommonClock_Config();
+
   /* USER CODE BEGIN SysInit */
 
   /* Apply the overclock here: after CubeMX's stock 480 MHz SystemClock_Config()
@@ -1035,6 +1237,7 @@ int main(void)
   MX_ADC1_Init();
   MX_DAC1_Init();
   MX_TIM15_Init();
+  MX_ADC3_Init();
   /* USER CODE BEGIN 2 */
 
   /* --- overclock bring-up / verification -------------------------------- */
@@ -1078,7 +1281,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
 		HAL_GPIO_TogglePin(LED_GPIO_Port,LED_Pin);   /* one toggle per block  */
 		OC_AdcCapturePrint();                        /* 2048 lines, repeat    */
-		HAL_Delay(500);
+		//HAL_Delay(500);
   }
   /* USER CODE END 3 */
 }
@@ -1136,6 +1339,32 @@ void SystemClock_Config(void)
   RCC_ClkInitStruct.APB4CLKDivider = RCC_APB4_DIV2;
 
   if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief Peripherals Common Clock Configuration
+  * @retval None
+  */
+void PeriphCommonClock_Config(void)
+{
+  RCC_PeriphCLKInitTypeDef PeriphClkInitStruct = {0};
+
+  /** Initializes the peripherals clock
+  */
+  PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_ADC;
+  PeriphClkInitStruct.PLL2.PLL2M = 16;
+  PeriphClkInitStruct.PLL2.PLL2N = 128;
+  PeriphClkInitStruct.PLL2.PLL2P = 2;
+  PeriphClkInitStruct.PLL2.PLL2Q = 2;
+  PeriphClkInitStruct.PLL2.PLL2R = 2;
+  PeriphClkInitStruct.PLL2.PLL2RGE = RCC_PLL2VCIRANGE_0;
+  PeriphClkInitStruct.PLL2.PLL2VCOSEL = RCC_PLL2VCOWIDE;
+  PeriphClkInitStruct.PLL2.PLL2FRACN = 0;
+  PeriphClkInitStruct.AdcClockSelection = RCC_ADCCLKSOURCE_PLL2;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
   {
     Error_Handler();
   }
