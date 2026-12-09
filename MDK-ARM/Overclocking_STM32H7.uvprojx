@@ -400,6 +400,11 @@
               <FilePath>../Core/Src/main.c</FilePath>
             </File>
             <File>
+              <FileName>oc_fetch_stress.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/oc_fetch_stress.c</FilePath>
+            </File>
+            <File>
               <FileName>gpio.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/gpio.c</FilePath>

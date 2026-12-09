@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <math.h>
 #include "arm_math.h"
+#include "oc_fetch_stress.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -144,13 +145,13 @@
  * No software lever is left above 750 MHz: VOS0 is the highest regulator
  * setting and the flash latency is already tuned. Only cooling could move it.
  * ------------------------------------------------------------------------ */
-#define OC_PLL_N         140U
+#define OC_PLL_N         140U//140U
 
 /* FLASH wait states are counted in HCLK cycles, so the right value depends on
  * the HPRE divider below, not on the CPU frequency:
  *   HPRE = /2, 710 MHz -> HCLK 355 MHz (2.8 ns) -> 7..8 WS
  *   HPRE = /4, 750 MHz -> HCLK 187.5 MHz (5.3 ns) -> 3..4 WS              */
-#define OC_FLASH_WS      FLASH_LATENCY_7
+#define OC_FLASH_WS      FLASH_LATENCY_4
 
 /* HCLK divider: /2 gives AXI = SYSCLK/2 (over the 240 MHz spec above 480 MHz),
  * /4 gives AXI = SYSCLK/4 (always within spec). /2 is the working choice: with
@@ -309,6 +310,7 @@ static uint32_t OC_AdcOnce(void);
 static void OC_DacAdcLoopback(void);
 static void OC_TriangleStart(void);
 static void OC_SysTickCheck(void);
+static void OC_FetchStressTest(void);
 static void OC_FftInit(void);
 static uint32_t OC_AdcSampleRate(void);
 static uint32_t OC_ReadTempRaw(void);
@@ -900,6 +902,44 @@ static void OC_TriangleStart(void)
  * else, so the host tool sees back-to-back clean blocks. Any failure stays
  * silent on purpose: printing a diagnostic mid-stream would corrupt it. */
 /* ===========================================================================
+ *  Instruction-fetch stress.
+ *
+ *  OC_FetchStress() runs OC_FS_FUNCS generated functions laid out over several
+ *  times the 16 KB I-cache, so after the first pass nearly every instruction
+ *  byte has to be fetched from flash again. The arithmetic is plain uint32 with
+ *  no undefined behaviour, so the generator predicts the exact checksum.
+ *
+ *  That makes this the only test here that can see a too-low FLASH_ACR.LATENCY.
+ *  OC_StressTest's loop body is 28 bytes and lives entirely in the cache, so it
+ *  reports the same number whatever the latency is. If LATENCY is below what
+ *  HCLK requires, the fetched instruction is not yet stable, the result
+ *  diverges, and the checksum moves - without any fault being raised.
+ *
+ *  A mismatch means the flash latency is too low, NOT that the CPU is broken.
+ * ========================================================================= */
+static void OC_FetchStressTest(void)
+{
+  uint32_t cyc0;
+  uint32_t cyc;
+  uint32_t chk;
+  uint32_t per_pass;
+
+  cyc0 = DWT->CYCCNT;
+  chk  = OC_FetchStress(OC_FS_PASSES);
+  cyc  = DWT->CYCCNT - cyc0;
+
+  per_pass = cyc / (uint32_t)OC_FS_PASSES;
+
+  OC_UartPrintf(" FETCH-TEST    : chk 0x%08X %s\r\n",
+                (unsigned)chk,
+                (chk == (uint32_t)OC_FS_EXPECT)
+                  ? "OK" : "MISMATCH -> FLASH latency too low");
+  OC_UartPrintf("                 %u funcs x %u passes | %u cyc | %u cyc/pass\r\n",
+                (unsigned)OC_FS_FUNCS, (unsigned)OC_FS_PASSES,
+                (unsigned)cyc, (unsigned)per_pass);
+}
+
+/* ===========================================================================
  *  Is SysTick really ticking at 1 ms after the overclock?
  *
  *  HAL_Init() loads SysTick from SystemCoreClock, which at that moment is the
@@ -1380,6 +1420,9 @@ int main(void)
                     (unsigned int)st);
     }
   }
+
+  /* --- does the flash reliably deliver instructions at this HCLK? ------- */
+  OC_FetchStressTest();
   /* --- one-shot performance snapshot (was per-loop, now boot only) ------ */
   OC_StressTest();
 	HAL_Delay(1);
