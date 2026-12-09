@@ -1149,7 +1149,11 @@ static void OC_AdcCapturePrint(void)
 
   if (done == 0U)
   {
-    return;                            /* drop the block, never print junk */
+    /* Say why: a silent return here looks exactly like a CPU hang from the
+     * outside, and the LED keeps blinking in both cases. */
+    OC_UartPrintf("#warn ADC capture timeout, DMA NDTR still %u\r\n",
+                  (unsigned)__HAL_DMA_GET_COUNTER(hadc1.DMA_Handle));
+    return;
   }
 
   /* The capture duration is measured rather than derived from the ADC clock
@@ -1161,6 +1165,7 @@ static void OC_AdcCapturePrint(void)
     s_adc_fs_hz = (uint32_t)(((uint64_t)OC_ADC_POINTS *
                               (uint64_t)SystemCoreClock) / (uint64_t)cap_cyc);
   }
+	OC_UartPrintf("adc done\n");
 
   /* ---- FFT, timed with the DWT cycle counter -------------------------- */
   for (i = 0U; i < OC_FFT_N; i++)
@@ -1199,12 +1204,12 @@ static void OC_AdcCapturePrint(void)
   }
 
   /* ---- one clean block ------------------------------------------------ */
-  for (i = 0U; i < OC_FFT_N; i++)
-  {
-    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
-                  (unsigned)s_adc_buf[i],
-                  (unsigned)(s_fft_mag[i] + 0.5f));
-  }
+//  for (i = 0U; i < OC_FFT_N; i++)
+//  {
+//    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
+//                  (unsigned)s_adc_buf[i],
+//                  (unsigned)(s_fft_mag[i] + 0.5f));
+//  }
 
   s_blk_count++;
   if ((OC_FFT_REPORT_EVERY != 0U) &&
@@ -1225,6 +1230,58 @@ static void OC_AdcCapturePrint(void)
                   (unsigned)(f0 / 10U), (unsigned)(f0 % 10U),
                   (unsigned)s_adc_fs_hz);
   }
+}
+
+/* ===========================================================================
+ *  What killed us? Dump the fault status registers before freezing.
+ *
+ *  This exists because the failures that matter happen minutes into a soak,
+ *  with nobody attached to a debugger. CFSR bit meanings follow ARMv7-M:
+ *    MMFSR[7:0]  IACCVIOL DACCVIOL MUNSTKERR MSTKERR MLSPERR MMARVALID
+ *    BFSR[15:8]  IBUSERR PRECISERR IMPRECISERR UNSTKERR STKERR LSPERR BFARVALID
+ *    UFSR[31:16] UNDEFINSTR INVSTATE INVPC NOCP UNALIGNED DIVBYZERO
+ *
+ *  For an overclock the interesting ones are IMPRECISERR (a bus transfer that
+ *  never completed - typical marginal AXI), PRECISERR (bad address), and
+ *  UNDEFINSTR / INVSTATE / NOCP (the core decoded garbage - typical marginal
+ *  core timing).
+ * ========================================================================= */
+void OC_FaultReport(void)
+{
+  uint32_t cfsr  = SCB->CFSR;
+  uint32_t hfsr  = SCB->HFSR;
+  uint32_t mmfar = SCB->MMFAR;
+  uint32_t bfar  = SCB->BFAR;
+
+  OC_UartPrintf("\r\n*** HARDFAULT ***\r\n");
+  OC_UartPrintf(" CFSR 0x%08X | HFSR 0x%08X | MMFAR 0x%08X | BFAR 0x%08X\r\n",
+                (unsigned)cfsr, (unsigned)hfsr,
+                (unsigned)mmfar, (unsigned)bfar);
+
+  if ((cfsr & 0x00000001UL) != 0U) { OC_UartPrintf("  IACCVIOL   : instruction fetch from an XN region\r\n"); }
+  if ((cfsr & 0x00000002UL) != 0U) { OC_UartPrintf("  DACCVIOL   : data access denied by MPU\r\n"); }
+  if ((cfsr & 0x00000008UL) != 0U) { OC_UartPrintf("  MUNSTKERR  : unstacking failed\r\n"); }
+  if ((cfsr & 0x00000010UL) != 0U) { OC_UartPrintf("  MSTKERR    : stacking failed (check MSP/PSP limits)\r\n"); }
+  if ((cfsr & 0x00000080UL) != 0U) { OC_UartPrintf("  MMARVALID  : MMFAR holds the faulting address\r\n"); }
+
+  if ((cfsr & 0x00000100UL) != 0U) { OC_UartPrintf("  IBUSERR    : instruction bus error\r\n"); }
+  if ((cfsr & 0x00000200UL) != 0U) { OC_UartPrintf("  PRECISERR  : precise data bus error at BFAR\r\n"); }
+  if ((cfsr & 0x00000400UL) != 0U) { OC_UartPrintf("  IMPRECISERR: imprecise bus error (write buffer / marginal AXI)\r\n"); }
+  if ((cfsr & 0x00000800UL) != 0U) { OC_UartPrintf("  UNSTKERR   : unstacking failed on exception return\r\n"); }
+  if ((cfsr & 0x00001000UL) != 0U) { OC_UartPrintf("  STKERR     : stacking failed on exception entry\r\n"); }
+  if ((cfsr & 0x00008000UL) != 0U) { OC_UartPrintf("  BFARVALID  : BFAR holds the faulting address\r\n"); }
+
+  if ((cfsr & 0x00010000UL) != 0U) { OC_UartPrintf("  UNDEFINSTR : undefined instruction\r\n"); }
+  if ((cfsr & 0x00020000UL) != 0U) { OC_UartPrintf("  INVSTATE   : invalid EPSR.T / ARM state\r\n"); }
+  if ((cfsr & 0x00040000UL) != 0U) { OC_UartPrintf("  INVPC      : invalid EXC_RETURN\r\n"); }
+  if ((cfsr & 0x00080000UL) != 0U) { OC_UartPrintf("  NOCP       : coprocessor access (FPU disabled?)\r\n"); }
+  if ((cfsr & 0x01000000UL) != 0U) { OC_UartPrintf("  UNALIGNED  : unaligned access trapped\r\n"); }
+  if ((cfsr & 0x02000000UL) != 0U) { OC_UartPrintf("  DIVBYZERO  : divide by zero trapped\r\n"); }
+
+  if ((hfsr & 0x40000000UL) != 0U) { OC_UartPrintf("  HFSR FORCED: escalated from a configurable fault\r\n"); }
+  if ((hfsr & 0x00000002UL) != 0U) { OC_UartPrintf("  HFSR VECTTBL: failed to read the vector table\r\n"); }
+
+  OC_UartPrintf(" (frozen in HardFault_Handler)\r\n");
 }
 
 /* USER CODE END 0 */
@@ -1325,9 +1382,9 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-		HAL_GPIO_TogglePin(LED_GPIO_Port,LED_Pin);   /* one toggle per block  */
-		OC_AdcCapturePrint();                        /* 2048 lines, repeat    */
-		//HAL_Delay(500);
+		/* The LED heartbeat lives in SysTick_Handler now - toggling it here
+		 * would blink at ~100 Hz and be useless as a liveness indicator.    */
+		OC_AdcCapturePrint();                        /* one report per block  */
   }
   /* USER CODE END 3 */
 }
@@ -1440,7 +1497,9 @@ void MPU_Config(void)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
+  /* A HAL call rejected a parameter or timed out. Freezing silently here is
+   * indistinguishable from a CPU hang, so say it out loud first. */
+  OC_UartPrintf("\r\n*** Error_Handler *** a HAL call failed and froze here\r\n");
   __disable_irq();
   while (1)
   {

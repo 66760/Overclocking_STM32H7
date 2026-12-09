@@ -85,7 +85,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  OC_FaultReport();
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -184,7 +184,20 @@ void PendSV_Handler(void)
 void SysTick_Handler(void)
 {
   /* USER CODE BEGIN SysTick_IRQn 0 */
+  /* Heartbeat driven by the interrupt, not by the main loop, so it tells the
+   * two failure modes apart without a debugger:
+   *   LED still blinking -> the CPU is alive, the main loop is stuck (ADC/DMA
+   *                         or the UART blocking transmit)
+   *   LED frozen         -> the CPU itself is wedged (hard fault, lock-up) */
+  {
+    static uint32_t hb;
 
+    if (++hb >= 500U)                    /* 500 ms at the 1 kHz tick */
+    {
+      hb = 0U;
+      HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+    }
+  }
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
   /* USER CODE BEGIN SysTick_IRQn 1 */
