@@ -1289,12 +1289,12 @@ static void OC_AdcCapturePrint(void)
   }
 
   /* ---- one clean block ------------------------------------------------ */
-//  for (i = 0U; i < OC_FFT_N; i++)
-//  {
-//    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
-//                  (unsigned)s_adc_buf[i],
-//                  (unsigned)(s_fft_mag[i] + 0.5f));
-//  }
+  for (i = 0U; i < OC_FFT_N; i++)
+  {
+    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
+                  (unsigned)s_adc_buf[i],
+                  (unsigned)(s_fft_mag[i] + 0.5f));
+  }
 
   s_blk_count++;
   if ((OC_FFT_REPORT_EVERY != 0U) &&
