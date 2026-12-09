@@ -158,6 +158,20 @@
 #error "the FFT length must match the capture length"
 #endif
 
+/* ---- scope marker on PE2 -------------------------------------------------
+ * Plain push-pull output at very-high speed. BSRR is a single 32-bit store:
+ * no read-modify-write, so it cannot disturb the other pins of port E, and it
+ * needs no library call. The low half sets, the high half clears, so the two
+ * macros are one cycle each and the pin edge lands within a couple of cycles
+ * of the instruction that follows.
+ *
+ * Width of the pulse therefore equals the FFT duration, the same span that
+ * DWT->CYCCNT measures - the two numbers should agree on the scope.
+ * ------------------------------------------------------------------------ */
+#define OC_MARK_HIGH()   (GPIO_FLAG_GPIO_Port->BSRR = (uint32_t)GPIO_FLAG_Pin)
+#define OC_MARK_LOW()    (GPIO_FLAG_GPIO_Port->BSRR = \
+                          ((uint32_t)GPIO_FLAG_Pin << 16U))
+
 /* ---- memory path test ----------------------------------------------------
  * Everything else in this harness runs out of registers and the stack, and the
  * stack lives in DTCM (0x20000000) which is NOT on the AXI bus. So the CPU
@@ -858,7 +872,10 @@ static void OC_FftInit(void)
  * then interleaved (re,im) for bins 1..N/2-1. Only 1024 bins are unique for a
  * real input, so bins 1..1023 are mirrored into 1025..2047 to fill all 2048
  * columns. Magnitudes are divided by N/2 so a full-scale component reads back
- * in ADC counts. */
+ * in ADC counts.
+ *
+ * PE2 goes high for the duration of the FFT call and low again right after it,
+ * so the width of that pulse is the number DWT->CYCCNT reports. */
 static void OC_AdcCapturePrint(void)
 {
   uint32_t i;
@@ -900,7 +917,9 @@ static void OC_AdcCapturePrint(void)
   }
 
   cyc0 = DWT->CYCCNT;
+  OC_MARK_HIGH();                          /* PE2 rising  -> scope trigger */
   arm_rfft_fast_f32(&s_fft_inst, s_fft_in, s_fft_out, 0U);
+  OC_MARK_LOW();                           /* PE2 falling -> pulse width   */
   fft_cyc = DWT->CYCCNT - cyc0;
 
   if (fft_cyc < s_fft_cyc_min)
