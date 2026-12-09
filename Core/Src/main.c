@@ -91,6 +91,18 @@
  *    then died at report 1036. That is the worst failure mode - a rare-event
  *    timing marginality that passes every short test. Treat 710 as a ceiling
  *    that must be backed off from, not as a working point.
+ * 5. The "hangs after a few minutes" that 700 MHz showed were NOT the clock.
+ *    They were HAL_UART_Transmit() leaving gState stuck at BUSY_TX after one
+ *    timeout, which silently swallows every later message while the CPU keeps
+ *    running - indistinguishable from a dead core from the outside. With that
+ *    fixed, 700 MHz with I-cache + D-cache ran for over an hour of continuous
+ *    ADC/FFT/UART load without a fault.
+ *
+ * FINAL STATE: 700 MHz, HPRE /2, FLASH_LATENCY_7, I-cache + D-cache + MPU,
+ * ADC3 on the internal temperature sensor, 2048-point CMSIS-DSP FFT per block.
+ * Verified 1 h+. For a delivered product still back off to 660..680 and soak
+ * for hours: AXI at 350 MHz runs 46 % over the 240 MHz spec and that is the
+ * part with no measurement backing its long-term reliability.
  *
  * Caches are worth more than the clock for DSP work (measured on this board):
  *   750/4 no cache : 235 MB/s
