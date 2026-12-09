@@ -172,16 +172,15 @@
 #define OC_FFT_REPORT_EVERY   1U
 
 /* ---- temperature and fundamental -----------------------------------------
- * A 16-bit conversion costs sampling + 8.5 ADC clocks; OC_ADC_CONV_CLKS is
- * that total for the CubeMX sampling time (16.5 + 8.5). It only feeds the
- * "what is the real sample rate" estimate, so keep it in sync if the sampling
- * time in the .ioc changes.
+ * A 16-bit conversion costs sampling + 8.5 ADC clocks. With the CubeMX
+ * sampling time of 8.5 cycles that is 17 clocks, used only for the initial
+ * estimate of the sample rate - the real rate is measured per capture.
  *
  * OC_F0_MIN_HZ ignores DC and the low bins it smears over: with a rectangular
  * window the DC term leaks into the first few bins and would otherwise win the
  * peak search every single time.
  * ------------------------------------------------------------------------ */
-#define OC_ADC_CONV_CLKS      25U
+#define OC_ADC_CONV_CLKS      17U
 #define OC_F0_MIN_HZ          2000U
 #define OC_F0_MIN_MAG         100.0f
 
@@ -830,6 +829,22 @@ static void OC_TriangleStart(void)
     return;
   }
 
+  /* CubeMX trap: with ContinuousConvMode enabled the external trigger only
+   * starts the FIRST conversion - the ADC then free-runs at its own clock and
+   * the TIM15 rate has no effect at all, which silently destroys the frequency
+   * axis of everything downstream. Clear CONT here so each trigger converts
+   * exactly once, and say so loudly if CubeMX still has it enabled.
+   * CFGR is only writable while the ADC is disabled, which is the state
+   * HAL_ADC_Init leaves it in, so this is safe at this point. */
+  if ((hadc1.Instance->CFGR & ADC_CFGR_CONT) != 0U)
+  {
+    CLEAR_BIT(hadc1.Instance->CFGR, ADC_CFGR_CONT);
+    hadc1.Init.ContinuousConvMode = DISABLE;
+    OC_UartPrintf(" WARNING: ADC ContinuousConvMode was ENABLED, i.e. the ADC\r\n"
+                  "          was free-running and ignoring TIM15. CONT cleared;\r\n"
+                  "          set it to Disabled in CubeMX to keep it that way.\r\n");
+  }
+
   SCB_CleanDCache_by_Addr((uint32_t *)s_dac_buf, (int32_t)(OC_DAC_POINTS * 2U));
   if (HAL_DAC_Start_DMA(&hdac1, DAC_CHANNEL_1, (uint32_t *)s_dac_buf,
                         OC_DAC_POINTS, DAC_ALIGN_12B_R) != HAL_OK)
@@ -1164,12 +1179,12 @@ static void OC_AdcCapturePrint(void)
   }
 
   /* ---- one clean block ------------------------------------------------ */
-//  for (i = 0U; i < OC_FFT_N; i++)
-//  {
-//    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
-//                  (unsigned)s_adc_buf[i],
-//                  (unsigned)(s_fft_mag[i] + 0.5f));
-//  }
+  for (i = 0U; i < OC_FFT_N; i++)
+  {
+    OC_UartPrintf("%u,%u,%u\r\n", (unsigned)i,
+                  (unsigned)s_adc_buf[i],
+                  (unsigned)(s_fft_mag[i] + 0.5f));
+  }
 
   s_blk_count++;
   if ((OC_FFT_REPORT_EVERY != 0U) &&
