@@ -343,7 +343,15 @@ static void OC_UartPrintf(const char *fmt, ...)
     {
       len = (int)(sizeof(s_oc_line) - 1U);
     }
-    (void)HAL_UART_Transmit(&huart1, (uint8_t *)s_oc_line, (uint16_t)len, 100U);
+    if (HAL_UART_Transmit(&huart1, (uint8_t *)s_oc_line, (uint16_t)len, 100U) != HAL_OK)
+    {
+      /* A transmit that timed out once leaves gState stuck at BUSY_TX, and
+       * every later HAL_UART_Transmit() then returns HAL_BUSY immediately -
+       * so one glitch silences the whole session and looks exactly like a
+       * CPU hang. Force the state back so the next call gets a chance. */
+      huart1.gState = HAL_UART_STATE_READY;
+      huart1.RxState = HAL_UART_STATE_READY;
+    }
   }
 }
 
