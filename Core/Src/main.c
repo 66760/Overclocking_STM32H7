@@ -804,9 +804,11 @@ static void OC_TriangleStart(void)
   }
   __HAL_TIM_SET_AUTORELOAD(&htim15, arr - 1U);
 
-  OC_UartPrintf(" DAC triangle : %u pts @ %u Hz = %u Hz on PA4\r\n",
-                (unsigned)OC_DAC_POINTS, (unsigned)OC_TRIG_HZ,
-                (unsigned)(OC_TRIG_HZ / OC_DAC_POINTS));
+  OC_UartPrintf(" DAC triangle : %u pts @ %u Hz trigger = %u Hz on PA4\r\n",
+                (unsigned)OC_DAC_POINTS,
+                (unsigned)(timclk / ((uint32_t)__HAL_TIM_GET_AUTORELOAD(&htim15) + 1U)),
+                (unsigned)((timclk / ((uint32_t)__HAL_TIM_GET_AUTORELOAD(&htim15) + 1U)) /
+                           OC_DAC_POINTS));
   OC_UartPrintf(" ADC capture  : %u pts per block, DMA one shot\r\n",
                 (unsigned)OC_ADC_POINTS);
 
@@ -901,16 +903,11 @@ static void OC_FftInit(void)
   s_fft_cyc_min = 0xFFFFFFFFU;
   s_fft_cyc_max = 0U;
   s_blk_count   = 0U;
-  s_adc_fs_hz   = OC_AdcSampleRate();
+  s_adc_fs_hz   = OC_AdcSampleRate();        /* seed, replaced by measurement */
 
-  OC_UartPrintf(" ADC1 sample rate : %u Hz (trigger %u Hz requested)\r\n",
+  OC_UartPrintf(" ADC clock tree suggests %u Hz (trigger asks %u Hz);\r\n"
+                " the real rate is measured per capture and shown as fs\r\n",
                 (unsigned)s_adc_fs_hz, (unsigned)OC_TRIG_HZ);
-  if (s_adc_fs_hz != (uint32_t)OC_TRIG_HZ)
-  {
-    OC_UartPrintf("   note: the ADC is conversion limited at this clock, so\r\n"
-                  "   f0 and the bin grid use %u Hz, not %u Hz\r\n",
-                  (unsigned)s_adc_fs_hz, (unsigned)OC_TRIG_HZ);
-  }
 
   if (arm_rfft_fast_init_f32(&s_fft_inst, (uint16_t)OC_FFT_N) != ARM_MATH_SUCCESS)
   {
@@ -1090,10 +1087,12 @@ static void OC_AdcCapturePrint(void)
   uint32_t done = 0U;
   uint32_t cyc0;
   uint32_t fft_cyc;
+  uint32_t cap_cyc;
   float32_t scale;
 
   SCB_CleanInvalidateDCache_by_Addr((uint32_t *)s_adc_buf,
                                     (int32_t)(OC_ADC_POINTS * 2U));
+  cyc0 = DWT->CYCCNT;
   if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)s_adc_buf, OC_ADC_POINTS) != HAL_OK)
   {
     return;
@@ -1109,12 +1108,23 @@ static void OC_AdcCapturePrint(void)
     }
   }
   (void)HAL_ADC_Stop_DMA(&hadc1);
+  cap_cyc = DWT->CYCCNT - cyc0;
   SCB_InvalidateDCache_by_Addr((uint32_t *)s_adc_buf,
                                (int32_t)(OC_ADC_POINTS * 2U));
 
   if (done == 0U)
   {
     return;                            /* drop the block, never print junk */
+  }
+
+  /* The capture duration is measured rather than derived from the ADC clock
+   * tree: it is the only way to know how many triggers actually turned into
+   * conversions. DMA start/stop overhead is a few us against 2..4 ms, so the
+   * rate comes out within a fraction of a percent. */
+  if (cap_cyc != 0U)
+  {
+    s_adc_fs_hz = (uint32_t)(((uint64_t)OC_ADC_POINTS *
+                              (uint64_t)SystemCoreClock) / (uint64_t)cap_cyc);
   }
 
   /* ---- FFT, timed with the DWT cycle counter -------------------------- */
@@ -1241,6 +1251,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   /* --- overclock bring-up / verification -------------------------------- */
+	HAL_Delay(1);
   OC_TestInit();                /* DWT cycle counter + benchmark seed       */
   OC_ReportClock();             /* clock tree read back from the RCC regs   */
   OC_SysTickCheck();            /* is the 1 ms time base still 1 ms?        */
