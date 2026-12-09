@@ -158,9 +158,14 @@
  * Both buffers are 32-byte aligned because the D-cache is enabled and DMA
  * buffers need cache maintenance.
  * ------------------------------------------------------------------------ */
-#define OC_TRIG_HZ        1000000UL   /* TIM15 update rate                  */
+#define OC_TRIG_HZ        1000000UL   /* reference trigger rate (see below) */
 #define OC_DAC_POINTS     100U        /* 1 MHz / 100 = 10 kHz triangle      */
 #define OC_ADC_POINTS     2048U       /* one capture                        */
+
+/* 0 = leave TIM15 exactly as CubeMX configured it, so Period in the .ioc is
+ * authoritative and the real trigger rate is read back from ARR. Set it to a
+ * frequency only when the trigger must be forced from code. */
+#define OC_TRIG_OVERRIDE_HZ   0U
 
 /* ---- FFT -----------------------------------------------------------------
  * One 2048-point real FFT per capture via CMSIS-DSP arm_rfft_fast_f32, timed
@@ -176,12 +181,14 @@
  * sampling time of 8.5 cycles that is 17 clocks, used only for the initial
  * estimate of the sample rate - the real rate is measured per capture.
  *
- * OC_F0_MIN_HZ ignores DC and the low bins it smears over: with a rectangular
- * window the DC term leaks into the first few bins and would otherwise win the
- * peak search every single time.
+ * OC_F0_SKIP_BINS ignores DC and the low bins it smears over. A bin count
+ * rather than a frequency, so it keeps working when CubeMX changes the TIM15
+ * Period and the sample rate moves: with a rectangular window the DC term
+ * leaks into the first two or three bins and would otherwise win the peak
+ * search every single time.
  * ------------------------------------------------------------------------ */
 #define OC_ADC_CONV_CLKS      17U
-#define OC_F0_MIN_HZ          2000U
+#define OC_F0_SKIP_BINS       5U
 #define OC_F0_MIN_MAG         100.0f
 
 /* DS temperature sensor calibration: TS_CAL1 at 30 C, TS_CAL2 at 110 C on
@@ -270,6 +277,7 @@ static uint32_t s_fft_cyc_min;
 static uint32_t s_fft_cyc_max;
 static uint32_t s_blk_count;
 static uint32_t s_adc_fs_hz;
+static uint32_t s_trig_hz;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -793,21 +801,33 @@ static void OC_TriangleStart(void)
     s_dac_buf[half + i] = (uint16_t)(4095U - v);
   }
 
-  /* ---- 2. TIM15 reload for an exact OC_TRIG_HZ ------------------------ */
+  /* ---- 2. TIM15 reload -------------------------------------------------
+   * By default the reload is left exactly as CubeMX programmed it, so Period
+   * in the .ioc stays authoritative. Set OC_TRIG_OVERRIDE_HZ to something else
+   * only when the trigger has to be forced from code. */
   pclk2  = HAL_RCC_GetPCLK2Freq();
   timclk = (pclk2 == HAL_RCC_GetHCLKFreq()) ? pclk2 : (pclk2 * 2U);
-  arr    = (timclk + (OC_TRIG_HZ / 2U)) / OC_TRIG_HZ;
-  if (arr == 0U)
+
+  if (OC_TRIG_OVERRIDE_HZ != 0U)
   {
-    arr = 1U;
+    arr = (timclk + (OC_TRIG_OVERRIDE_HZ / 2U)) / OC_TRIG_OVERRIDE_HZ;
+    if (arr < 2U)
+    {
+      arr = 2U;
+    }
+    __HAL_TIM_SET_AUTORELOAD(&htim15, arr - 1U);
   }
-  __HAL_TIM_SET_AUTORELOAD(&htim15, arr - 1U);
+
+  /* whatever ended up in ARR is the truth, including the PR value */
+  s_trig_hz = timclk / ((uint32_t)__HAL_TIM_GET_AUTORELOAD(&htim15) + 1U);
+  if (s_trig_hz == 0U)
+  {
+    s_trig_hz = 1U;
+  }
 
   OC_UartPrintf(" DAC triangle : %u pts @ %u Hz trigger = %u Hz on PA4\r\n",
-                (unsigned)OC_DAC_POINTS,
-                (unsigned)(timclk / ((uint32_t)__HAL_TIM_GET_AUTORELOAD(&htim15) + 1U)),
-                (unsigned)((timclk / ((uint32_t)__HAL_TIM_GET_AUTORELOAD(&htim15) + 1U)) /
-                           OC_DAC_POINTS));
+                (unsigned)OC_DAC_POINTS, (unsigned)s_trig_hz,
+                (unsigned)(s_trig_hz / OC_DAC_POINTS));
   OC_UartPrintf(" ADC capture  : %u pts per block, DMA one shot\r\n",
                 (unsigned)OC_ADC_POINTS);
 
@@ -920,9 +940,9 @@ static void OC_FftInit(void)
   s_blk_count   = 0U;
   s_adc_fs_hz   = OC_AdcSampleRate();        /* seed, replaced by measurement */
 
-  OC_UartPrintf(" ADC clock tree suggests %u Hz (trigger asks %u Hz);\r\n"
+  OC_UartPrintf(" ADC clock tree suggests %u Hz (trigger is %u Hz);\r\n"
                 " the real rate is measured per capture and shown as fs\r\n",
-                (unsigned)s_adc_fs_hz, (unsigned)OC_TRIG_HZ);
+                (unsigned)s_adc_fs_hz, (unsigned)s_trig_hz);
 
   if (arm_rfft_fast_init_f32(&s_fft_inst, (uint16_t)OC_FFT_N) != ARM_MATH_SUCCESS)
   {
@@ -970,7 +990,7 @@ static uint32_t OC_AdcSampleRate(void)
 
   if (f_adc == 0U)
   {
-    return (uint32_t)OC_TRIG_HZ;
+    return s_trig_hz;
   }
 
   f_conv = f_adc / OC_ADC_CONV_CLKS;
@@ -979,7 +999,7 @@ static uint32_t OC_AdcSampleRate(void)
     f_conv = 1U;
   }
 
-  return (f_conv < (uint32_t)OC_TRIG_HZ) ? f_conv : (uint32_t)OC_TRIG_HZ;
+  return (f_conv < s_trig_hz) ? f_conv : s_trig_hz;
 }
 
 /* One polling conversion on ADC3, which is the only ADC wired to the internal
@@ -1020,10 +1040,10 @@ static int32_t OC_RawToTemp_x10(uint32_t raw)
          span;
 }
 
-/* Fundamental from the magnitude spectrum: skip everything below
- * OC_F0_MIN_HZ, take the largest remaining bin and refine it with a
- * three-point parabolic fit so the answer is not stuck on the 488 Hz bin
- * grid. Returns frequency in 0.1 Hz, or 0 when nothing stands out. */
+/* Fundamental from the magnitude spectrum: skip the first OC_F0_SKIP_BINS
+ * (DC plus its leakage), take the largest remaining bin and refine it with a
+ * three-point parabolic fit so the answer is not stuck on the bin grid.
+ * Returns frequency in 0.1 Hz, or 0 when nothing stands out. */
 static uint32_t OC_FindF0_x10(uint32_t fs_hz)
 {
   uint32_t k;
@@ -1036,7 +1056,7 @@ static uint32_t OC_FindF0_x10(uint32_t fs_hz)
   float32_t off;
   float32_t f;
 
-  kmin = (OC_F0_MIN_HZ * OC_FFT_N) / fs_hz;      /* first usable bin */
+  kmin = OC_F0_SKIP_BINS;                        /* first usable bin */
   if (kmin < 1U)
   {
     kmin = 1U;
