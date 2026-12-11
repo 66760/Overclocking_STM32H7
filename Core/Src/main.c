@@ -167,7 +167,7 @@
  * No software lever is left above 750 MHz: VOS0 is the highest regulator
  * setting and the flash latency is already tuned. Only cooling could move it.
  * ------------------------------------------------------------------------ */
-#define OC_PLL_N         140U
+#define OC_PLL_N         96U //140
 
 /* FLASH wait states are counted in HCLK cycles, not in CPU cycles, so the
  * value depends on the HPRE divider below rather than on the CPU frequency:
@@ -701,6 +701,7 @@ static void OC_MemReadSweep(void)
   uint32_t on[4];
   uint32_t on_cyc[4];
   uint32_t off[4];
+  uint32_t off_cyc[4];
   uint32_t i;
 
   /* Cache on, lines resident where they fit. */
@@ -719,17 +720,29 @@ static void OC_MemReadSweep(void)
   for (i = 0U; i < 4U; i++)
   {
     off[i] = OC_MemReadWords(kw[i] * 256U, 0U);
+    off_cyc[i] = (uint32_t)s_oc_rd_cyc;
   }
   SCB_EnableDCache();
 
   for (i = 0U; i < 4U; i++)
   {
-    OC_UartPrintf(" rd %2u KB: %5u MB/s (%3u%%) %6u cyc | no cache: %5u MB/s (%3u%%)\r\n",
+    uint64_t bytes = (uint64_t)kw[i] * 1024ULL;
+
+    /* Computed here from the raw cycle counts rather than trusting the
+     * helper's return value: the 64 KB row printed 0 MB/s for two builds
+     * while its cycle count was plainly fine, so the bytes/s figure is now
+     * derived from what is actually being displayed. */
+    on[i] = (uint32_t)((bytes * (uint64_t)(SystemCoreClock / 1000000U)) /
+                       ((on_cyc[i] != 0U) ? (uint64_t)on_cyc[i] : 1ULL));
+    off[i] = (uint32_t)((bytes * (uint64_t)(SystemCoreClock / 1000000U)) /
+                        ((off_cyc[i] != 0U) ? (uint64_t)off_cyc[i] : 1ULL));
+
+    OC_UartPrintf(" rd %2u KB: %5u MB/s (%3u%%) %6u cyc | no cache: %5u MB/s (%3u%%) %6u cyc\r\n",
                   (unsigned)kw[i], (unsigned)on[i],
                   (unsigned)((theory != 0U) ? ((on[i] * 100U) / theory) : 0U),
-                  (unsigned)on_cyc[i],
-                  (unsigned)off[i],
-                  (unsigned)((theory != 0U) ? ((off[i] * 100U) / theory) : 0U));
+                  (unsigned)on_cyc[i], (unsigned)off[i],
+                  (unsigned)((theory != 0U) ? ((off[i] * 100U) / theory) : 0U),
+                  (unsigned)off_cyc[i]);
   }
 }
 
