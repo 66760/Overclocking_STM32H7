@@ -633,21 +633,51 @@ static uint32_t OC_MemPeakRead(void)
 {
   const uint32_t *p = (const uint32_t *)OC_MEM_BASE;
   uint32_t i;
-  uint32_t sum = 0U;
   uint32_t cyc0;
   uint32_t cyc;
   uint32_t mbs;
+  uint32_t s0 = 0U;
+  uint32_t s1 = 0U;
+  uint32_t s2 = 0U;
+  uint32_t s3 = 0U;
+  uint32_t s4 = 0U;
+  uint32_t s5 = 0U;
+  uint32_t s6 = 0U;
+  uint32_t s7 = 0U;
+
+  if ((OC_MEM_WORDS % 8U) != 0U)
+  {
+    return 0U;
+  }
 
   cyc0 = DWT->CYCCNT;
-  __asm volatile ("" ::: "memory");        /* keep the loop inside the window */
-  for (i = 0U; i < OC_MEM_WORDS; i++)
+  __asm volatile ("" ::: "memory");
+  /* Eight independent accumulators, unrolled by eight.
+   *
+   * A naive "sum += p[i]" loop compiles to LDR + ADD + SUBS + BNE, i.e. about
+   * four instructions per word, which even with Cortex-M7 dual issue is ~2
+   * cycles per word - twice what the bus can deliver, so the bus sits idle and
+   * the loop measures the instruction issue rate instead of the AXI port.
+   * Measured that way this function reported 1266 MB/s = 45 % of the ceiling.
+   *
+   * Eight separate accumulators remove the dependency chain between the adds
+   * and give the compiler a block load, cutting it to ~1.25 instructions per
+   * word. Only then does the loop become bus bound. */
+  for (i = 0U; i < OC_MEM_WORDS; i += 8U)
   {
-    sum += p[i];
+    s0 += p[i + 0U];
+    s1 += p[i + 1U];
+    s2 += p[i + 2U];
+    s3 += p[i + 3U];
+    s4 += p[i + 4U];
+    s5 += p[i + 5U];
+    s6 += p[i + 6U];
+    s7 += p[i + 7U];
   }
   __asm volatile ("" ::: "memory");
   cyc = DWT->CYCCNT - cyc0;
 
-  s_oc_sink = sum;                         /* keep the loop from vanishing */
+  s_oc_sink = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7;
 
   if (cyc == 0U)
   {
