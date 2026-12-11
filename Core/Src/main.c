@@ -167,7 +167,7 @@
  * No software lever is left above 750 MHz: VOS0 is the highest regulator
  * setting and the flash latency is already tuned. Only cooling could move it.
  * ------------------------------------------------------------------------ */
-#define OC_PLL_N         96U //140
+#define OC_PLL_N         140U //140
 
 /* FLASH wait states are counted in HCLK cycles, not in CPU cycles, so the
  * value depends on the HPRE divider below rather than on the CPU frequency:
