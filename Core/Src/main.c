@@ -632,21 +632,23 @@ static void OC_MemTest(void)
 /* ===========================================================================
  *  Peak sequential read - the number people usually mean by "bandwidth".
  *
- *  A scalar "sum += p[i]" loop cannot reach the bus limit on Cortex-M7: it
- *  needs two or more instructions per word (load plus add plus loop), and the
- *  core issues at most one or two per cycle, so the loop ends up measuring the
- *  instruction issue rate while the bus idles. Measured here that way it gave
- *  2.21 cycles/word, 45 % of the port; unrolling it by eight made it *worse*
- *  (2.51) because eight accumulators plus eight destination registers spill.
+ *  Two things had to be fixed before this could report the port instead of
+ *  something else, and the first attempt got them backwards:
  *
- *  So the loop below hands the block load to the assembler: one LDMIA of eight
- *  words per iteration, consuming a single register and letting the other seven
- *  go, which comes to four instructions per eight words - about 0.5 per word,
- *  comfortably under the 1 word per cycle the port can deliver. Now the AXI
- *  interface, not the core, decides the answer.
+ *  1. Traffic. OC_MemTest() runs first and dirties the whole buffer, so the
+ *     read pass was paying a 32-byte writeback for every 32-byte fill. That
+ *     alone doubles the cost to ~2 cycles/word and caps the result at half the
+ *     port, whatever the loop looks like. Cleaning the cache first removes it.
  *
- *  This measures delivery into the register file; it deliberately does no work
- *  with the data, because doing work would put the core back in the way.
+ *  2. Instruction count, which mattered less than expected. A scalar
+ *     "sum += p[i]" loop needs 2+ instructions per word and ARMCLANG would not
+ *     turn it into block loads, so the loop below hands the LDMIA to the
+ *     assembler: eight words per instruction, about 0.5 instructions per word.
+ *     Worth doing, but it only pays off once the traffic is right.
+ *
+ *  With both fixed the pass costs one 32-byte fill per cache line and nothing
+ *  else: 4 AXI clocks at 8 bytes each = 8 CPU cycles per line = 1 cycle/word,
+ *  which is the HCLK x 8 = 2.80 GB/s ceiling at a 350 MHz AXI clock.
  * ========================================================================= */
 static uint32_t OC_MemPeakRead(void)
 {
@@ -661,6 +663,21 @@ static uint32_t OC_MemPeakRead(void)
   {
     return 0U;
   }
+
+  /* Drop every line of the buffer from the D-cache first.
+   *
+   * OC_MemTest() has just written this whole 64 KB, so all of it sits dirty in
+   * cache. Reading it without cleaning makes every miss evict a dirty line,
+   * and the port then carries 32 bytes of writeback per 32 bytes of read -
+   * double the traffic, about 2 cycles per word instead of 1. That is what all
+   * three earlier versions of this function were actually measuring: 1266,
+   * 1115 and 1329 MB/s for 2.25, 2.25 and 0.5 instructions per word. The
+   * instruction count barely mattered; the traffic did.
+   *
+   * With the lines clean and invalid, the pass costs one 32-byte fill per line
+   * and nothing else, which is the number this function is supposed to report. */
+  SCB_CleanInvalidateDCache_by_Addr((void *)OC_MEM_BASE,
+                                    (int32_t)(OC_MEM_WORDS * 4U));
 
   cyc0 = DWT->CYCCNT;
   __asm volatile (
