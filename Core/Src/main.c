@@ -629,21 +629,33 @@ static void OC_MemTest(void)
  *  roughly a third of this. Both numbers are real; quoting either one without
  *  saying which access pattern produced it is what causes the confusion.
  * ========================================================================= */
+/* ===========================================================================
+ *  Peak sequential read - the number people usually mean by "bandwidth".
+ *
+ *  A scalar "sum += p[i]" loop cannot reach the bus limit on Cortex-M7: it
+ *  needs two or more instructions per word (load plus add plus loop), and the
+ *  core issues at most one or two per cycle, so the loop ends up measuring the
+ *  instruction issue rate while the bus idles. Measured here that way it gave
+ *  2.21 cycles/word, 45 % of the port; unrolling it by eight made it *worse*
+ *  (2.51) because eight accumulators plus eight destination registers spill.
+ *
+ *  So the loop below hands the block load to the assembler: one LDMIA of eight
+ *  words per iteration, consuming a single register and letting the other seven
+ *  go, which comes to four instructions per eight words - about 0.5 per word,
+ *  comfortably under the 1 word per cycle the port can deliver. Now the AXI
+ *  interface, not the core, decides the answer.
+ *
+ *  This measures delivery into the register file; it deliberately does no work
+ *  with the data, because doing work would put the core back in the way.
+ * ========================================================================= */
 static uint32_t OC_MemPeakRead(void)
 {
   const uint32_t *p = (const uint32_t *)OC_MEM_BASE;
-  uint32_t i;
+  uint32_t n = OC_MEM_WORDS / 8U;
+  uint32_t acc = 0U;
   uint32_t cyc0;
   uint32_t cyc;
   uint32_t mbs;
-  uint32_t s0 = 0U;
-  uint32_t s1 = 0U;
-  uint32_t s2 = 0U;
-  uint32_t s3 = 0U;
-  uint32_t s4 = 0U;
-  uint32_t s5 = 0U;
-  uint32_t s6 = 0U;
-  uint32_t s7 = 0U;
 
   if ((OC_MEM_WORDS % 8U) != 0U)
   {
@@ -651,33 +663,18 @@ static uint32_t OC_MemPeakRead(void)
   }
 
   cyc0 = DWT->CYCCNT;
-  __asm volatile ("" ::: "memory");
-  /* Eight independent accumulators, unrolled by eight.
-   *
-   * A naive "sum += p[i]" loop compiles to LDR + ADD + SUBS + BNE, i.e. about
-   * four instructions per word, which even with Cortex-M7 dual issue is ~2
-   * cycles per word - twice what the bus can deliver, so the bus sits idle and
-   * the loop measures the instruction issue rate instead of the AXI port.
-   * Measured that way this function reported 1266 MB/s = 45 % of the ceiling.
-   *
-   * Eight separate accumulators remove the dependency chain between the adds
-   * and give the compiler a block load, cutting it to ~1.25 instructions per
-   * word. Only then does the loop become bus bound. */
-  for (i = 0U; i < OC_MEM_WORDS; i += 8U)
-  {
-    s0 += p[i + 0U];
-    s1 += p[i + 1U];
-    s2 += p[i + 2U];
-    s3 += p[i + 3U];
-    s4 += p[i + 4U];
-    s5 += p[i + 5U];
-    s6 += p[i + 6U];
-    s7 += p[i + 7U];
-  }
-  __asm volatile ("" ::: "memory");
+  __asm volatile (
+    "1:                        \n\t"
+    "ldmia %[p]!, {r4-r11}     \n\t"
+    "eor   %[a], %[a], r4      \n\t"
+    "subs  %[n], %[n], #1      \n\t"
+    "bne   1b                  \n\t"
+    : [p] "+r" (p), [n] "+r" (n), [a] "+r" (acc)
+    :
+    : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "cc", "memory");
   cyc = DWT->CYCCNT - cyc0;
 
-  s_oc_sink = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7;
+  s_oc_sink = acc;                         /* keep the loop from vanishing */
 
   if (cyc == 0U)
   {
@@ -1546,7 +1543,7 @@ int main(void)
 
   /* --- CMSIS-DSP FFT instance ------------------------------------------ */
   OC_FftInit();
-
+	HAL_Delay(1000);
   /* USER CODE END 2 */
 
   /* Infinite loop */
