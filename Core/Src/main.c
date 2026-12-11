@@ -823,6 +823,16 @@ static void OC_MemReadSweep(void)
     nmc = (uint32_t)s_oc_rd_cyc;
     SCB_EnableDCache();
 
+    /* Recompute both figures from the cycle counts being printed, exactly as
+     * the 32-bit rows do: the previous build printed 10563 MB/s next to a
+     * 28,742 cycle count, and those two cannot both be true. */
+    mb = (uint32_t)(((uint64_t)OC_MEM_WORDS * 4ULL *
+                     (uint64_t)(SystemCoreClock / 1000000U)) /
+                    ((mc != 0U) ? (uint64_t)mc : 1ULL));
+    nmb = (uint32_t)(((uint64_t)OC_MEM_WORDS * 4ULL *
+                      (uint64_t)(SystemCoreClock / 1000000U)) /
+                     ((nmc != 0U) ? (uint64_t)nmc : 1ULL));
+
     OC_UartPrintf(" rd 64 KB LDRD(64-bit): %5u MB/s (%3u%%) %6u cyc | no cache: %5u MB/s (%3u%%) %6u cyc\r\n",
                   (unsigned)mb,
                   (unsigned)((theory != 0U) ? ((mb * 100U) / theory) : 0U),
