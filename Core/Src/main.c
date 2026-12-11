@@ -694,6 +694,65 @@ static uint32_t OC_MemReadWords(uint32_t words, uint32_t do_clean)
                      (uint64_t)(SystemCoreClock / 1000000U)) / (uint64_t)cyc);
 }
 
+/* ===========================================================================
+ *  The same read through 64-bit loads.
+ *
+ *  Cortex-M7 is a 32-bit core but its load/store unit does take LDRD, which
+ *  moves two words per instruction from an 8-byte aligned address. That is the
+ *  difference the whole bandwidth question turns on: "without wait state" means
+ *  one access completes per clock, so a 32-bit access carries 4 bytes per AXI
+ *  clock and a 64-bit one carries 8.
+ *
+ *  Four LDRDs and the loop overhead come to six instructions per eight words,
+ *  comfortably under the eight cycles those eight words need at the port's full
+ *  width, so the port - not the core - decides the result.
+ * ========================================================================= */
+static uint32_t OC_MemRead64(uint32_t words, uint32_t do_clean)
+{
+  const uint32_t *p = (const uint32_t *)OC_MEM_BASE;
+  uint32_t n = words / 8U;                 /* four LDRD = eight words */
+  uint32_t cyc0;
+  uint32_t cyc;
+
+  s_oc_rd_cyc = 0U;
+
+  if ((words == 0U) || ((words % 8U) != 0U) ||
+      (((uint32_t)(uintptr_t)p & 7U) != 0U))
+  {
+    return 0U;                            /* LDRD needs 8-byte alignment */
+  }
+
+  if (do_clean != 0U)
+  {
+    SCB_CleanInvalidateDCache_by_Addr((void *)OC_MEM_BASE,
+                                      (int32_t)(words * 4U));
+  }
+
+  cyc0 = DWT->CYCCNT;
+  __asm volatile (
+    "1:                          \n\t"
+    "ldrd  r4,  r5,  [%[p]], #8  \n\t"
+    "ldrd  r6,  r7,  [%[p]], #8  \n\t"
+    "ldrd  r8,  r9,  [%[p]], #8  \n\t"
+    "ldrd  r10, r11, [%[p]], #8  \n\t"
+    "subs  %[n], %[n], #1        \n\t"
+    "bne   1b                    \n\t"
+    : [p] "+r" (p), [n] "+r" (n)
+    :
+    : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "cc", "memory");
+  cyc = DWT->CYCCNT - cyc0;
+
+  s_oc_rd_cyc = cyc;                       /* diagnostic: raw cycle count */
+
+  if (cyc == 0U)
+  {
+    cyc = 1U;
+  }
+
+  return (uint32_t)(((uint64_t)words * 4ULL *
+                     (uint64_t)(SystemCoreClock / 1000000U)) / (uint64_t)cyc);
+}
+
 static void OC_MemReadSweep(void)
 {
   static const uint32_t kw[4] = { 8U, 16U, 32U, 64U };
@@ -743,6 +802,33 @@ static void OC_MemReadSweep(void)
                   (unsigned)on_cyc[i], (unsigned)off[i],
                   (unsigned)((theory != 0U) ? ((off[i] * 100U) / theory) : 0U),
                   (unsigned)off_cyc[i]);
+  }
+
+  /* Same 64 KB, this time through 64-bit loads. If the access width is what
+   * limits the figure above, this row should come out roughly twice as fast;
+   * if it does not, the width theory is wrong. */
+  {
+    uint32_t mb;
+    uint32_t mc;
+    uint32_t nmb;
+    uint32_t nmc;
+
+    (void)OC_MemRead64(OC_MEM_WORDS, 1U);          /* fill */
+    mb = OC_MemRead64(OC_MEM_WORDS, 0U);           /* timed */
+    mc = (uint32_t)s_oc_rd_cyc;
+
+    SCB_DisableDCache();
+    (void)OC_MemRead64(OC_MEM_WORDS, 1U);
+    nmb = OC_MemRead64(OC_MEM_WORDS, 0U);
+    nmc = (uint32_t)s_oc_rd_cyc;
+    SCB_EnableDCache();
+
+    OC_UartPrintf(" rd 64 KB LDRD(64-bit): %5u MB/s (%3u%%) %6u cyc | no cache: %5u MB/s (%3u%%) %6u cyc\r\n",
+                  (unsigned)mb,
+                  (unsigned)((theory != 0U) ? ((mb * 100U) / theory) : 0U),
+                  (unsigned)mc, (unsigned)nmb,
+                  (unsigned)((theory != 0U) ? ((nmb * 100U) / theory) : 0U),
+                  (unsigned)nmc);
   }
 }
 
