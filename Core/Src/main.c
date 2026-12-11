@@ -694,18 +694,35 @@ static void OC_MemReadSweep(void)
 {
   static const uint32_t kw[4] = { 8U, 16U, 32U, 64U };
   uint32_t theory = (HAL_RCC_GetHCLKFreq() / 1000000U) * 8U;
+  uint32_t on[4];
+  uint32_t off[4];
   uint32_t i;
-  uint32_t mb;
 
+  /* Cache on, lines resident where they fit. */
   for (i = 0U; i < 4U; i++)
   {
     (void)OC_MemReadWords(kw[i] * 256U, 1U);     /* fill the cache */
-    mb = OC_MemReadWords(kw[i] * 256U, 0U);      /* timed, lines resident */
+    on[i] = OC_MemReadWords(kw[i] * 256U, 0U);   /* timed */
+  }
 
-    OC_UartPrintf(" rd %2u KB: %5u MB/s = %3u%% of %u MB/s\r\n",
-                  (unsigned)kw[i], (unsigned)mb,
-                  (unsigned)((theory != 0U) ? ((mb * 100U) / theory) : 0U),
-                  (unsigned)theory);
+  /* Cache off. For a streaming read with no reuse the D-cache earns nothing:
+   * every access still has to look up a tag it is going to miss, so the
+   * comparison is worth making rather than assuming. SCB_DisableDCache cleans
+   * and invalidates first, so nothing is lost. */
+  SCB_DisableDCache();
+  for (i = 0U; i < 4U; i++)
+  {
+    off[i] = OC_MemReadWords(kw[i] * 256U, 0U);
+  }
+  SCB_EnableDCache();
+
+  for (i = 0U; i < 4U; i++)
+  {
+    OC_UartPrintf(" rd %2u KB: %5u MB/s (%3u%%) | no cache: %5u MB/s (%3u%%)\r\n",
+                  (unsigned)kw[i], (unsigned)on[i],
+                  (unsigned)((theory != 0U) ? ((on[i] * 100U) / theory) : 0U),
+                  (unsigned)off[i],
+                  (unsigned)((theory != 0U) ? ((off[i] * 100U) / theory) : 0U));
   }
 }
 
