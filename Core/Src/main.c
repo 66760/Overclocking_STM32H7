@@ -330,7 +330,7 @@ static uint32_t OC_SelfTest(void);
 static OC_NOINLINE uint32_t OC_LcgBlock(uint32_t iters, uint32_t seed);
 static void OC_StressTest(void);
 static void OC_MemTest(void);
-static uint32_t OC_MemPeakRead(void);
+static void OC_MemReadSweep(void);
 static void OC_ClockApply(void);
 static uint32_t OC_AdcOnce(void);
 static void OC_DacAdcLoopback(void);
@@ -617,67 +617,55 @@ static void OC_MemTest(void)
 }
 
 /* ===========================================================================
- *  Peak sequential read - the number people usually mean by "memory bandwidth".
+ *  Read bandwidth against buffer size - the experiment that separates a bus
+ *  limit from a core limit.
  *
- *  Deliberately NOT volatile, so the compiler is free to unroll and use block
- *  loads (LDM). That is the only way to reach the AXI limit of 8 bytes per AXI
- *  clock, which at HCLK = SYSCLK/2 is one word per CPU cycle. The ceiling is
- *  therefore HCLK x 8 bytes = 2.80 GB/s at a 350 MHz AXI clock.
+ *  Four earlier versions of this measurement all landed between 1115 and 1329
+ *  MB/s no matter what the loop looked like: a scalar accumulator, an 8x
+ *  unroll, an LDM block loader, and an LDM block loader after cleaning the
+ *  cache. Two rounds of "fix" went by without moving the number, which is the
+ *  signal that the variable under test was never the one being changed.
  *
- *  OC_MemTest() measures the opposite extreme on purpose: a volatile
- *  load-multiply-store, one dependent transaction at a time, which lands at
- *  roughly a third of this. Both numbers are real; quoting either one without
- *  saying which access pattern produced it is what causes the confusion.
+ *  The absolute value is also suspicious in a specific way: 1115..1329 is
+ *  80..95 % of HCLK x 4 = 1400 MB/s (a 32-bit port) and 40..47 % of
+ *  HCLK x 8 = 2800 MB/s (a 64-bit port). So the width of the AXI SRAM port is
+ *  the open question, not the loop.
+ *
+ *  Instead of guessing again, this sweep reads four sizes twice each: once to
+ *  pull them into the D-cache, then timed with the lines still resident.
+ *
+ *      8 K, 16 K   fit in the 16 KB D-cache  -> served from cache
+ *     32 K, 64 K   do not fit               -> every line misses
+ *
+ *  Read the break, not the absolute numbers:
+ *
+ *    - 8 K much faster than 64 K  -> the core and cache are fine, 64 K is the
+ *                                    port, and the port is what it is
+ *    - every size in the same place -> the limit is the load path itself, and
+ *                                    the 2.8 GB/s figure is not reachable from
+ *                                    this core at all
  * ========================================================================= */
-/* ===========================================================================
- *  Peak sequential read - the number people usually mean by "bandwidth".
- *
- *  Two things had to be fixed before this could report the port instead of
- *  something else, and the first attempt got them backwards:
- *
- *  1. Traffic. OC_MemTest() runs first and dirties the whole buffer, so the
- *     read pass was paying a 32-byte writeback for every 32-byte fill. That
- *     alone doubles the cost to ~2 cycles/word and caps the result at half the
- *     port, whatever the loop looks like. Cleaning the cache first removes it.
- *
- *  2. Instruction count, which mattered less than expected. A scalar
- *     "sum += p[i]" loop needs 2+ instructions per word and ARMCLANG would not
- *     turn it into block loads, so the loop below hands the LDMIA to the
- *     assembler: eight words per instruction, about 0.5 instructions per word.
- *     Worth doing, but it only pays off once the traffic is right.
- *
- *  With both fixed the pass costs one 32-byte fill per cache line and nothing
- *  else: 4 AXI clocks at 8 bytes each = 8 CPU cycles per line = 1 cycle/word,
- *  which is the HCLK x 8 = 2.80 GB/s ceiling at a 350 MHz AXI clock.
- * ========================================================================= */
-static uint32_t OC_MemPeakRead(void)
+static uint32_t OC_MemReadWords(uint32_t words, uint32_t do_clean)
 {
   const uint32_t *p = (const uint32_t *)OC_MEM_BASE;
-  uint32_t n = OC_MEM_WORDS / 8U;
+  uint32_t n = words / 8U;
   uint32_t acc = 0U;
   uint32_t cyc0;
   uint32_t cyc;
-  uint32_t mbs;
 
-  if ((OC_MEM_WORDS % 8U) != 0U)
+  if ((words == 0U) || ((words % 8U) != 0U))
   {
     return 0U;
   }
 
-  /* Drop every line of the buffer from the D-cache first.
-   *
-   * OC_MemTest() has just written this whole 64 KB, so all of it sits dirty in
-   * cache. Reading it without cleaning makes every miss evict a dirty line,
-   * and the port then carries 32 bytes of writeback per 32 bytes of read -
-   * double the traffic, about 2 cycles per word instead of 1. That is what all
-   * three earlier versions of this function were actually measuring: 1266,
-   * 1115 and 1329 MB/s for 2.25, 2.25 and 0.5 instructions per word. The
-   * instruction count barely mattered; the traffic did.
-   *
-   * With the lines clean and invalid, the pass costs one 32-byte fill per line
-   * and nothing else, which is the number this function is supposed to report. */
-  SCB_CleanInvalidateDCache_by_Addr((void *)OC_MEM_BASE,
-                                    (int32_t)(OC_MEM_WORDS * 4U));
+  /* Dropping the lines matters when whatever ran last left the buffer dirty:
+   * every miss would then evict a dirty line and the port would carry 32 bytes
+   * of writeback per 32 bytes of fill. */
+  if (do_clean != 0U)
+  {
+    SCB_CleanInvalidateDCache_by_Addr((void *)OC_MEM_BASE,
+                                      (int32_t)(words * 4U));
+  }
 
   cyc0 = DWT->CYCCNT;
   __asm volatile (
@@ -698,9 +686,27 @@ static uint32_t OC_MemPeakRead(void)
     cyc = 1U;
   }
 
-  mbs = (uint32_t)(((uint64_t)OC_MEM_WORDS * 4ULL *
-                    (uint64_t)(SystemCoreClock / 1000000U)) / (uint64_t)cyc);
-  return mbs;
+  return (uint32_t)(((uint64_t)words * 4ULL *
+                     (uint64_t)(SystemCoreClock / 1000000U)) / (uint64_t)cyc);
+}
+
+static void OC_MemReadSweep(void)
+{
+  static const uint32_t kw[4] = { 8U, 16U, 32U, 64U };
+  uint32_t theory = (HAL_RCC_GetHCLKFreq() / 1000000U) * 8U;
+  uint32_t i;
+  uint32_t mb;
+
+  for (i = 0U; i < 4U; i++)
+  {
+    (void)OC_MemReadWords(kw[i] * 256U, 1U);     /* fill the cache */
+    mb = OC_MemReadWords(kw[i] * 256U, 0U);      /* timed, lines resident */
+
+    OC_UartPrintf(" rd %2u KB: %5u MB/s = %3u%% of %u MB/s\r\n",
+                  (unsigned)kw[i], (unsigned)mb,
+                  (unsigned)((theory != 0U) ? ((mb * 100U) / theory) : 0U),
+                  (unsigned)theory);
+  }
 }
 
 /* ===========================================================================
@@ -1541,17 +1547,8 @@ int main(void)
 	HAL_Delay(1);
 	OC_MemTest();
 
-  /* --- peak sequential read, to be reported next to the volatile figure - */
-  {
-    uint32_t peak   = OC_MemPeakRead();
-    uint32_t theory = (HAL_RCC_GetHCLKFreq() / 1000000U) * 8U;   /* 8 B/AXI clk */
-
-    OC_UartPrintf(" mem rd: %u KB seq | %u MB/s = %u%% of %u MB/s theoretical\r\n",
-                  (unsigned)((OC_MEM_WORDS * 4UL) / 1024UL),
-                  (unsigned)peak,
-                  (unsigned)((theory != 0U) ? ((peak * 100U) / theory) : 0U),
-                  (unsigned)theory);
-  }
+  /* --- read bandwidth vs buffer size: bus limit or core limit? ---------- */
+  OC_MemReadSweep();
   /* --- DAC / ADC bring-up: one conversion per code, no DMA -------------- */
   //OC_DacAdcLoopback();
 
