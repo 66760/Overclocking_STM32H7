@@ -176,7 +176,7 @@
  *                        FLASH LATENCY table at the top of this file - the
  *                        fetch stress test fails at 2 WS and passes from 3)
  *   HPRE = /4, 750 MHz -> HCLK 187.5 MHz -> 3..4 WS                       */
-#define OC_FLASH_WS      FLASH_LATENCY_4
+#define OC_FLASH_WS      FLASH_LATENCY_7
 
 /* HCLK divider: /2 gives AXI = SYSCLK/2 (over the 240 MHz spec above 480 MHz),
  * /4 gives AXI = SYSCLK/4 (always within spec). /2 is the working choice: with
@@ -330,6 +330,7 @@ static uint32_t OC_SelfTest(void);
 static OC_NOINLINE uint32_t OC_LcgBlock(uint32_t iters, uint32_t seed);
 static void OC_StressTest(void);
 static void OC_MemTest(void);
+static uint32_t OC_MemPeakRead(void);
 static void OC_ClockApply(void);
 static uint32_t OC_AdcOnce(void);
 static void OC_DacAdcLoopback(void);
@@ -613,6 +614,49 @@ static void OC_MemTest(void)
                 (unsigned int)((OC_MEM_WORDS * 4UL) / 1024UL),
                 (unsigned int)cyc, (unsigned int)mbs, (unsigned int)sum,
                 (sum == OC_MEM_SUM) ? "OK" : "MISMATCH");
+}
+
+/* ===========================================================================
+ *  Peak sequential read - the number people usually mean by "memory bandwidth".
+ *
+ *  Deliberately NOT volatile, so the compiler is free to unroll and use block
+ *  loads (LDM). That is the only way to reach the AXI limit of 8 bytes per AXI
+ *  clock, which at HCLK = SYSCLK/2 is one word per CPU cycle. The ceiling is
+ *  therefore HCLK x 8 bytes = 2.80 GB/s at a 350 MHz AXI clock.
+ *
+ *  OC_MemTest() measures the opposite extreme on purpose: a volatile
+ *  load-multiply-store, one dependent transaction at a time, which lands at
+ *  roughly a third of this. Both numbers are real; quoting either one without
+ *  saying which access pattern produced it is what causes the confusion.
+ * ========================================================================= */
+static uint32_t OC_MemPeakRead(void)
+{
+  const uint32_t *p = (const uint32_t *)OC_MEM_BASE;
+  uint32_t i;
+  uint32_t sum = 0U;
+  uint32_t cyc0;
+  uint32_t cyc;
+  uint32_t mbs;
+
+  cyc0 = DWT->CYCCNT;
+  __asm volatile ("" ::: "memory");        /* keep the loop inside the window */
+  for (i = 0U; i < OC_MEM_WORDS; i++)
+  {
+    sum += p[i];
+  }
+  __asm volatile ("" ::: "memory");
+  cyc = DWT->CYCCNT - cyc0;
+
+  s_oc_sink = sum;                         /* keep the loop from vanishing */
+
+  if (cyc == 0U)
+  {
+    cyc = 1U;
+  }
+
+  mbs = (uint32_t)(((uint64_t)OC_MEM_WORDS * 4ULL *
+                    (uint64_t)(SystemCoreClock / 1000000U)) / (uint64_t)cyc);
+  return mbs;
 }
 
 /* ===========================================================================
@@ -1452,6 +1496,18 @@ int main(void)
   OC_StressTest();
 	HAL_Delay(1);
 	OC_MemTest();
+
+  /* --- peak sequential read, to be reported next to the volatile figure - */
+  {
+    uint32_t peak   = OC_MemPeakRead();
+    uint32_t theory = (HAL_RCC_GetHCLKFreq() / 1000000U) * 8U;   /* 8 B/AXI clk */
+
+    OC_UartPrintf(" mem rd: %u KB seq | %u MB/s = %u%% of %u MB/s theoretical\r\n",
+                  (unsigned)((OC_MEM_WORDS * 4UL) / 1024UL),
+                  (unsigned)peak,
+                  (unsigned)((theory != 0U) ? ((peak * 100U) / theory) : 0U),
+                  (unsigned)theory);
+  }
   /* --- DAC / ADC bring-up: one conversion per code, no DMA -------------- */
   //OC_DacAdcLoopback();
 
